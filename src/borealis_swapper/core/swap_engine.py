@@ -202,6 +202,16 @@ class SwapEngine:
                     "작업 도중 다른 SteamVR USB 장치가 추가 연결되었습니다! 안전을 위해 중단합니다."
                 )
             if rep.safe_for_flash and rep.safe_mode in expected_modes:
+                if (
+                    rep.safe_mode == "ready_app"
+                    and rep.target_device is not None
+                    and not rep.target_device.has_control_interface
+                ):
+                    # On Windows composite USB devices (e.g. Index Controller / Tracker 3.0),
+                    # mi_01/mi_02 can finish PnP binding before mi_00 (the HID control interface
+                    # that handles Feature Report 0x05). Keep waiting until mi_00 appears.
+                    self.sleep_fn(0.35)
+                    continue
                 return rep
             self.sleep_fn(0.35)
         detail = (
@@ -283,16 +293,23 @@ class SwapEngine:
 
         return profile, ice_info, app_info
 
-    def _enter_bootloader(self, report: InterlockReport, log: LogCallback) -> InterlockReport:
+    def _enter_bootloader(
+        self,
+        report: InterlockReport,
+        log: LogCallback,
+        *,
+        preferred_path: str | None = None,
+    ) -> InterlockReport:
         if report.safe_mode == "ready_bootloader":
             verified = self._assert_interlock({"ready_bootloader"}, "Bootloader 상태 확인")
             log("장치가 이미 Bootloader 모드(28DE:2301)입니다.")
             return verified
         verified = self._assert_interlock({"ready_app"}, "Bootloader 진입 요청")
         assert verified.target_device is not None
+        target_path = preferred_path or verified.target_device.primary_path
         log("부트로더 진입 요청 중 (HID R_COMMAND=2)...")
         try:
-            with self.client_factory(verified.target_device.primary_path, verified.target_device.serial) as cli:
+            with self.client_factory(target_path, verified.target_device.serial) as cli:
                 cli.restart(bootloader=True)
         except (WatchmanHidError, OSError) as exc:
             log(f"HID 부트로더 요청 실패({exc}), `lighthouse_watchman_update -bw3`로 대체 시도...")
@@ -337,16 +354,102 @@ class SwapEngine:
                 "기기의 고유 캘리브레이션 보호를 위해 백업 없이는 플래싱을 진행하지 않습니다."
             ) from exc
 
+    def _candidate_hid_paths(self, rep: InterlockReport, *, include_non_zero: bool) -> list[str]:
+        assert rep.target_device is not None
+        dev = rep.target_device
+        paths: list[str] = []
+        if dev.primary_path:
+            paths.append(dev.primary_path)
+        for iface, p in dev.interface_paths:
+            if iface in (0, -1) and p not in paths:
+                paths.append(p)
+        if include_non_zero:
+            for _iface, p in dev.interface_paths:
+                if p not in paths:
+                    paths.append(p)
+        return paths
+
+    def _inspect_live_device_with_retry(
+        self,
+        initial_rep: InterlockReport,
+        serial_hint: str,
+        stage_label: str,
+        log: LogCallback,
+        *,
+        settle_before_s: float = 0.8,
+        max_attempts: int = 10,
+        retry_delay_s: float = 0.75,
+        also_read_conf: bool = False,
+    ) -> tuple[InterlockReport, DeviceSnapshot, str, tuple[bytes, str] | None, str | None]:
+        """Inspect a freshly rebooted Watchman v3 device with handle-reopen & USB re-enumeration.
+
+        Right after `lighthouse_watchman_update` reboots a device (2301 -> 2300) on Windows,
+        the USB HID control pipe / FPGA init can take a few seconds to settle or invalidate an
+        early handle. Closing, re-enumerating USB, and reopening recovers cleanly instead of
+        failing with `HID GET 0x05 응답 없음: read error`.
+        """
+        if settle_before_s > 0:
+            self.sleep_fn(settle_before_s)
+
+        rep = initial_rep
+        last_err: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                rep = self._wait_for_mode(
+                    {"ready_app"},
+                    timeout_s=10.0,
+                    log=log,
+                    label=f"{stage_label} USB 재확인",
+                )
+            candidates = self._candidate_hid_paths(rep, include_non_zero=(attempt >= 3))
+            for cand_path in candidates:
+                try:
+                    with self.client_factory(cand_path, serial_hint) as cli:
+                        snap = cli.inspect_device()
+                        conf_pair: tuple[bytes, str] | None = None
+                        conf_err: str | None = None
+                        if also_read_conf:
+                            try:
+                                conf_pair = cli.read_stored_config()
+                            except WatchmanHidError as exc:
+                                conf_err = str(exc)
+                    return rep, snap, cand_path, conf_pair, conf_err
+                except (WatchmanHidError, OSError) as exc:
+                    last_err = exc
+
+            if attempt < max_attempts:
+                ifaces = (
+                    ",".join(str(i) for i, _ in rep.target_device.interface_paths)
+                    if rep.target_device
+                    else "?"
+                )
+                log(
+                    f"[{stage_label}] 부팅 직후 USB HID 응답 대기 중 ({last_err}, ifaces=[{ifaces}]) "
+                    f"— 핸들 재오픈 재시도 ({attempt}/{max_attempts - 1})..."
+                )
+                self.sleep_fn(retry_delay_s)
+
+        raise SwapError(
+            f"[{stage_label}] 장치 부팅 후 HID 응답(0x05)을 받지 못했습니다 ({max_attempts}회 재시도): {last_err}"
+        )
+
     def _verify_live_hwid(
         self,
         rep: InterlockReport,
         expected_profile: BoardProfile,
         serial_hint: str,
         stage_label: str,
-    ) -> DeviceSnapshot:
-        assert rep.target_device is not None
-        with self.client_factory(rep.target_device.primary_path, serial_hint) as cli:
-            snap = cli.inspect_device()
+        log: LogCallback,
+    ) -> tuple[InterlockReport, DeviceSnapshot, str]:
+        fresh_rep, snap, working_path, _conf, _conf_err = self._inspect_live_device_with_retry(
+            rep,
+            serial_hint,
+            stage_label,
+            log,
+            settle_before_s=0.8,
+            max_attempts=10,
+            retry_delay_s=0.75,
+        )
         if snap.identity.profile is None or snap.identity.profile.board_type != expected_profile.board_type:
             raise SwapError(
                 f"[{stage_label}] 하드웨어 HWID 불일치! "
@@ -355,7 +458,7 @@ class SwapEngine:
             )
         if is_unique_serial(snap.serial):
             self.store.record_device_identity(snap.serial, expected_profile.board_type, snap.identity.hwid)
-        return snap
+        return fresh_rep, snap, working_path
 
     def execute_swap(
         self,
@@ -462,7 +565,9 @@ class SwapEngine:
                     "핀·FPGA 구동 전 장치를 안전하게 보호했을 가능성이 높습니다.\n"
                     "잘못된 FPGA(CB132/BG121)가 구워지지 않도록 iCE40 단계를 중단했습니다. 올바른 기종을 선택해 다시 시도하세요."
                 )
-            mid_snap = self._verify_live_hwid(after_app, profile, serial, "Borealis 선행 부팅 HWID 검증")
+            after_app, mid_snap, working_path = self._verify_live_hwid(
+                after_app, profile, serial, "Borealis 선행 부팅 HWID 검증", log
+            )
             serial = mid_snap.serial
             if not mid_snap.is_borealis:
                 raise SwapError(
@@ -486,7 +591,7 @@ class SwapEngine:
 
             # STAGE B: Flash Aurora iCE40 FPGA ONLY AFTER hardware HWID is confirmed!
             emit(4, f"Aurora iCE40 FPGA 플래싱 ({plan.ice40_fw_path.name})")
-            self._enter_bootloader(after_app, log)
+            self._enter_bootloader(after_app, log, preferred_path=working_path)
             self._run_lwu(
                 [
                     "-mw3",
@@ -525,13 +630,16 @@ class SwapEngine:
                 log=log,
                 label="순정 iCE40 플래싱 후 재연결",
             )
+            working_ice_path: str | None = None
             if after_ice.safe_mode == "ready_app":
-                mid_snap = self._verify_live_hwid(after_ice, profile, serial, "순정 FPGA 적용 후 HWID 검증")
+                after_ice, mid_snap, working_ice_path = self._verify_live_hwid(
+                    after_ice, profile, serial, "순정 FPGA 적용 후 HWID 검증", log
+                )
                 serial = mid_snap.serial
 
             # STAGE B: Flash Stock Application firmware
             emit(4, f"순정 Application 펌웨어 플래싱 ({plan.app_fw_path.name})")
-            self._enter_bootloader(after_ice, log)
+            self._enter_bootloader(after_ice, log, preferred_path=working_ice_path)
             self._run_lwu(
                 [
                     "-mw3",
@@ -560,25 +668,33 @@ class SwapEngine:
         # 6) Post-flash CRC-32, HWID, mode & calibration verification
         emit(6, "플래싱 결과 해시(CRC-32) · 캘리브레이션 · 절전 상태 사후 검증")
         warnings: list[str] = []
-        with self.client_factory(final_rep.target_device.primary_path, serial) as cli:
-            post_snap = cli.inspect_device()
-            serial = post_snap.serial
+        _final_rep, post_snap, _final_path, conf_pair, conf_err = self._inspect_live_device_with_retry(
+            final_rep,
+            serial,
+            "최종 사후 검증",
+            log,
+            settle_before_s=0.0,
+            max_attempts=10,
+            retry_delay_s=0.75,
+            also_read_conf=True,
+        )
+        serial = post_snap.serial
 
-            # Verify calibration is still readable & unchanged after swap
-            try:
-                post_comp, _post_text = cli.read_stored_config()
-                post_sha = hashlib.sha256(post_comp).hexdigest()
-                if backup_sha256 and post_sha != backup_sha256:
-                    warnings.append(
-                        f"주의: 스왑 전후 stored_conf 해시가 다릅니다 "
-                        f"(전={backup_sha256[:10]}..., 후={post_sha[:10]}...). 백업 파일이 보관되어 있습니다."
-                    )
-                else:
-                    log(f"캘리브레이션(stored_conf) 무결성 유지 확인 완료 (SHA256={post_sha[:12]}...).")
-            except WatchmanHidError as exc:
+        # Verify calibration is still readable & unchanged after swap
+        if conf_pair is not None:
+            post_comp, _post_text = conf_pair
+            post_sha = hashlib.sha256(post_comp).hexdigest()
+            if backup_sha256 and post_sha != backup_sha256:
                 warnings.append(
-                    f"주의: 스왑 후 stored_conf 확인 실패({exc}). backups 폴더의 백업을 확인하세요."
+                    f"주의: 스왑 전후 stored_conf 해시가 다릅니다 "
+                    f"(전={backup_sha256[:10]}..., 후={post_sha[:10]}...). 백업 파일이 보관되어 있습니다."
                 )
+            else:
+                log(f"캘리브레이션(stored_conf) 무결성 유지 확인 완료 (SHA256={post_sha[:12]}...).")
+        elif conf_err:
+            warnings.append(
+                f"주의: 스왑 후 stored_conf 확인 실패({conf_err}). backups 폴더의 백업을 확인하세요."
+            )
 
         if post_snap.identity.profile is None or post_snap.identity.profile.board_type != profile.board_type:
             raise SwapError(

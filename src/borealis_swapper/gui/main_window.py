@@ -726,7 +726,7 @@ class MainWindow(QMainWindow):
         snap = self.last_scan.snapshot
         self._wait_for_active_scan()
         try:
-            with WatchmanClient.open(dev.primary_path, snap.serial) as cli:
+            with WatchmanClient.open(snap.usb_path or dev.primary_path, snap.serial) as cli:
                 comp, text = cli.read_stored_config()
             sha = hashlib.sha256(comp).hexdigest()
             ts = time.strftime("%Y%m%d-%H%M%S")

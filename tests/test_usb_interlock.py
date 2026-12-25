@@ -155,6 +155,60 @@ class TestUsbInterlock(unittest.TestCase):
         self.assertFalse(rep.safe_for_flash)
         self.assertEqual(len(rep.devices), 2)
 
+    def test_control_interface_flag_and_vendor_usage_page_priority(self) -> None:
+        # When Windows PnP enumerates mi_01/mi_02 before mi_00 on reboot, has_control_interface is False
+        partial = [
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=WATCHMAN_V3_APP_PID,
+                serial="LHR-9FDA032F",
+                product_string="Watchman",
+                manufacturer_string="Valve",
+                interface_number=1,
+                path=r"\\?\hid#vid_28de&pid_2300&mi_01#7&abc&0&0000#{4d1e55b2}",
+            ),
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=WATCHMAN_V3_APP_PID,
+                serial="LHR-9FDA032F",
+                product_string="Watchman",
+                manufacturer_string="Valve",
+                interface_number=2,
+                path=r"\\?\hid#vid_28de&pid_2300&mi_02#7&abc&0&0000#{4d1e55b2}",
+            ),
+        ]
+        rep_partial = evaluate_interlock(partial, process_detector=lambda: ())
+        assert rep_partial.target_device is not None
+        self.assertFalse(rep_partial.target_device.has_control_interface)
+
+        # Once mi_00 appears with multiple collections, vendor usage_page (0xFF00) wins primary_path
+        full = partial + [
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=WATCHMAN_V3_APP_PID,
+                serial="LHR-9FDA032F",
+                product_string="Watchman",
+                manufacturer_string="Valve",
+                interface_number=0,
+                path=r"\\?\hid#vid_28de&pid_2300&mi_00&col01#7&abc&0&0000#{4d1e55b2}",
+                usage_page=0x0001,
+            ),
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=WATCHMAN_V3_APP_PID,
+                serial="LHR-9FDA032F",
+                product_string="Watchman",
+                manufacturer_string="Valve",
+                interface_number=0,
+                path=r"\\?\hid#vid_28de&pid_2300&mi_00&col02#7&abc&0&0000#{4d1e55b2}",
+                usage_page=0xFF00,
+            ),
+        ]
+        rep_full = evaluate_interlock(full, process_detector=lambda: ())
+        assert rep_full.target_device is not None
+        self.assertTrue(rep_full.target_device.has_control_interface)
+        self.assertIn("col02", rep_full.target_device.primary_path)
+
 
 if __name__ == "__main__":
     unittest.main()

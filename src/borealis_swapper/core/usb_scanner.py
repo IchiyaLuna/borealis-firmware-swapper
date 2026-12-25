@@ -137,6 +137,7 @@ class RawHidEntry:
     manufacturer_string: str
     interface_number: int
     path: str
+    usage_page: int = 0
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,13 @@ class UsbSteamVrDevice:
     primary_path: str  # Interface 0 (or -1) HID path for Watchman feature reports
     interface_paths: tuple[tuple[int, str], ...]
     kind: str  # "watchman_v3_app" | "watchman_v3_bootloader" | "other_steamvr"
+
+    @property
+    def has_control_interface(self) -> bool:
+        """True if Watchman v3 App control interface (interface 0 / mi_00) is enumerated."""
+        if self.kind != "watchman_v3_app":
+            return True
+        return any(iface in (0, -1) for iface, _ in self.interface_paths)
 
     @property
     def display_label(self) -> str:
@@ -250,7 +258,12 @@ def group_steamvr_devices(entries: Iterable[RawHidEntry]) -> tuple[UsbSteamVrDev
         for sub_idx, items in enumerate(subgroups):
             items_sorted = sorted(
                 items,
-                key=lambda x: (0 if x.interface_number in (0, -1) else 1, x.interface_number, x.path),
+                key=lambda x: (
+                    0 if x.interface_number in (0, -1) else 1,
+                    0 if x.usage_page >= 0xFF00 else (1 if x.usage_page == 0 else 2),
+                    x.interface_number,
+                    x.path,
+                ),
             )
             first = items_sorted[0]
             serial = next((x.serial for x in items_sorted if x.serial and x.serial != "?"), "?")
@@ -343,6 +356,7 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
                 manufacturer_string=mfg,
                 interface_number=int(info.get("interface_number", 0)),
                 path=path_str,
+                usage_page=int(info.get("usage_page", 0) or 0),
             )
         )
     return out

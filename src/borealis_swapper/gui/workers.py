@@ -76,25 +76,33 @@ class DeviceScanWorker(QThread):
         if (
             interlock.target_device is not None
             and interlock.target_device.kind == "watchman_v3_app"
+            and interlock.target_device.has_control_interface
             and not interlock.steamvr_running
         ):
             can_reuse_cache = (
                 not self.force_inspect
                 and self.cached_snapshot is not None
                 and self.cached_device_key == interlock.target_device.device_key
-                and self.cached_snapshot.usb_path == interlock.target_device.primary_path
+                and any(p == self.cached_snapshot.usb_path for _, p in interlock.target_device.interface_paths)
             )
             if can_reuse_cache:
                 assert self.cached_snapshot is not None
                 snapshot = self.cached_snapshot
                 verdict = self.store.resolve_installed_status(snapshot)
             else:
-                try:
-                    with WatchmanClient.open(
-                        interlock.target_device.primary_path,
-                        interlock.target_device.serial,
-                    ) as cli:
-                        snapshot = cli.inspect_device()
+                dev = interlock.target_device
+                cand_paths = [dev.primary_path] + [
+                    p for iface, p in dev.interface_paths if iface in (0, -1) and p != dev.primary_path
+                ]
+                last_exc: Exception | None = None
+                for cand_path in cand_paths:
+                    try:
+                        with WatchmanClient.open(cand_path, dev.serial) as cli:
+                            snapshot = cli.inspect_device()
+                        break
+                    except (WatchmanHidError, OSError) as exc:
+                        last_exc = exc
+                if snapshot is not None:
                     if (
                         snapshot.identity.is_poc_supported
                         and snapshot.identity.profile is not None
@@ -106,8 +114,8 @@ class DeviceScanWorker(QThread):
                             snapshot.identity.hwid,
                         )
                     verdict = self.store.resolve_installed_status(snapshot)
-                except (WatchmanHidError, OSError) as exc:
-                    inspect_err = str(exc)
+                elif last_exc is not None:
+                    inspect_err = str(last_exc)
 
         self.finished_scan.emit(ScanOutcome(interlock, snapshot, verdict, inspect_err))
 

@@ -27,6 +27,7 @@ from borealis_swapper.core.watchman_hid import (
     ConsoleInfoStatus,
     DeviceSnapshot,
     FlashRegionStatus,
+    WatchmanHidError,
     parse_version_report,
 )
 from tests.test_fw_format import make_fake_ice40_fw, make_fake_samg55_app_bin
@@ -290,6 +291,98 @@ class TestSwapEngine(unittest.TestCase):
                 SwapPlan("borealis", "vive_tracker_ver3", self.aurora_v3_fw, self.borealis_app_fw),
                 log=lambda _m: None,
             )
+
+    def test_recovers_from_post_reboot_mi00_delay_and_transient_hid_0x05_read_error(self) -> None:
+        state = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        post_flash_polls = {"remaining_no_mi00": 0, "remaining_read_errors": 0}
+
+        def flaky_interlock() -> InterlockReport:
+            rep = state.interlock()
+            if (
+                rep.safe_mode == "ready_app"
+                and rep.target_device is not None
+                and post_flash_polls["remaining_no_mi00"] > 0
+            ):
+                post_flash_polls["remaining_no_mi00"] -= 1
+                partial_dev = UsbSteamVrDevice(
+                    device_key=rep.target_device.device_key,
+                    vid=rep.target_device.vid,
+                    pid=rep.target_device.pid,
+                    serial=rep.target_device.serial,
+                    product_string=rep.target_device.product_string,
+                    manufacturer_string=rep.target_device.manufacturer_string,
+                    primary_path="mock://mi_01",
+                    interface_paths=((1, "mock://mi_01"),),
+                    kind="watchman_v3_app",
+                )
+                return InterlockReport(
+                    devices=(partial_dev,),
+                    steamvr_running=False,
+                    steamvr_processes=(),
+                    safe_for_flash=True,
+                    safe_mode="ready_app",
+                    target_device=partial_dev,
+                    block_reasons=(),
+                )
+            return rep
+
+        class _FlakyPostRebootClient(_MockWatchmanClient):
+            def __init__(self, st: _MockDeviceState, path: str) -> None:
+                super().__init__(st)
+                self.path = path
+
+            def inspect_device(self) -> DeviceSnapshot:
+                if self.path != "mock://dev0":
+                    raise WatchmanHidError("HID GET 0x05 응답 없음: wrong interface")
+                if post_flash_polls["remaining_read_errors"] > 0:
+                    post_flash_polls["remaining_read_errors"] -= 1
+                    raise WatchmanHidError("HID GET 0x05 응답 없음: read error")
+                return super().inspect_device()
+
+        def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=ice40" in cmd:
+                state.flashed_targets.append(("ice40", fw_path))
+                state.aurora_design = info.aurora_design if info.is_aurora else None
+            elif "--target=application" in cmd:
+                state.flashed_targets.append(("application", fw_path))
+                state.app_crc = info.raw_crc32 or 0
+                state.is_borealis = info.is_borealis_app
+            state.mode = "ready_app"
+            # Simulate Windows PnP exposing mi_01 before mi_00 + 2 transient HID 0x05 read errors
+            post_flash_polls["remaining_no_mi00"] = 2
+            post_flash_polls["remaining_read_errors"] = 2
+            return 0, "Successfully updated firmware"
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=flaky_interlock,
+            client_factory=lambda path, _s: _FlakyPostRebootClient(state, path),  # type: ignore[arg-type,return-value]
+            lwu_runner=lwu_runner,
+            sleep_fn=lambda _s: None,
+        )
+
+        logs: list[str] = []
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+                commit_sha="e512bd05a46f8afe37b7b5abf053f6bde6e31f8d",
+                aurora_tag="v0.0.1-fpga",
+            ),
+            log=logs.append,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(res.verdict.mode, "borealis_aurora")
+        self.assertEqual([t[0] for t in state.flashed_targets], ["application", "ice40"])
+        self.assertEqual(post_flash_polls["remaining_no_mi00"], 0)
+        self.assertEqual(post_flash_polls["remaining_read_errors"], 0)
+        self.assertTrue(any("핸들 재오픈 재시도" in m for m in logs))
 
 
 if __name__ == "__main__":

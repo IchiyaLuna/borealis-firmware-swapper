@@ -374,7 +374,9 @@ class WatchmanClient:
         raise WatchmanHidError(f"HID SET 0x{data[0]:02X} 전송 실패: {last_err}")
 
     def read_version(self) -> VersionReport:
-        return parse_version_report(self.get_report(R_VERSION))
+        # Fail fast (~0.75s) on a single handle so callers can close, re-enumerate USB,
+        # and reopen a fresh handle if Windows PnP or post-flash reboot invalidated it.
+        return parse_version_report(self.get_report(R_VERSION, tries=30, delay_s=0.025))
 
     def read_text(self, from_oldest: bool = False) -> str:
         if from_oldest:
