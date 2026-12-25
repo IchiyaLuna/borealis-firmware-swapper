@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from borealis_swapper import __version__
 from borealis_swapper.config import (
     BOREALIS_API_BASE,
     BOREALIS_BRANCH,
@@ -27,7 +28,7 @@ from borealis_swapper.core.fw_format import TARGET_ICE40, FirmwareInfo, inspect_
 
 ProgressCallback = Callable[[str, int, int], None]
 
-USER_AGENT = "BorealisSwapper/0.1.0 (+https://github.com/Nyabsi/Borealis)"
+USER_AGENT = f"BorealisSwapper/{__version__} (+https://github.com/Nyabsi/Borealis)"
 COMMIT_META_FILE = ".borealis_commit.json"
 
 
