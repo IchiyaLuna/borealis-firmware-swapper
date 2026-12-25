@@ -180,6 +180,8 @@ class MainWindow(QMainWindow):
         self.lbl_app_info.setWordWrap(True)
         self.lbl_ice_info = QLabel("-")
         self.lbl_ice_info.setWordWrap(True)
+        self.lbl_radio_info = QLabel("-")
+        self.lbl_radio_info.setWordWrap(True)
         self.lbl_telemetry = QLabel("-")
         self.lbl_telemetry.setWordWrap(True)
 
@@ -188,6 +190,7 @@ class MainWindow(QMainWindow):
         form.addRow("현재 판정:", self.lbl_verdict)
         form.addRow("Application:", self.lbl_app_info)
         form.addRow("iCE40 FPGA:", self.lbl_ice_info)
+        form.addRow("Radio (nRF52):", self.lbl_radio_info)
         form.addRow("절전 / 배터리:", self.lbl_telemetry)
         status_lay.addLayout(form)
 
@@ -724,6 +727,12 @@ class MainWindow(QMainWindow):
                 f"{verdict.app_label}\n{verdict.app_hash_match}  (빌드: {snap.version_report.fw_date_utc})"
             )
             self.lbl_ice_info.setText(f"{verdict.ice40_label}\n{verdict.ice40_hash_match}")
+            radio_text = (
+                f"{verdict.radio_label}\n{verdict.radio_detail}"
+                if verdict.radio_detail
+                else verdict.radio_label
+            )
+            self._set_radio_label(verdict.radio_kind, radio_text)
 
             tel_parts: list[str] = []
             if snap.beam_status:
@@ -747,7 +756,21 @@ class MainWindow(QMainWindow):
             self.lbl_verdict.setText(fallback_msg)
             self.lbl_app_info.setText("-")
             self.lbl_ice_info.setText("-")
+            self._set_radio_label("unknown", "-")
             self.lbl_telemetry.setText("-")
+
+    def _set_radio_label(self, radio_kind: str, text: str) -> None:
+        obj_name = (
+            "RadioDoorman"
+            if radio_kind == "doorman"
+            else "RadioStock"
+            if radio_kind == "stock"
+            else "RadioUnknown"
+        )
+        self.lbl_radio_info.setObjectName(obj_name)
+        self.lbl_radio_info.style().unpolish(self.lbl_radio_info)
+        self.lbl_radio_info.style().polish(self.lbl_radio_info)
+        self.lbl_radio_info.setText(text)
 
     def _set_banner(self, obj_name: str, title: str, detail: str) -> None:
         self.banner_frame.setObjectName(obj_name)
@@ -939,6 +962,11 @@ class MainWindow(QMainWindow):
             aurora_tag = None
             mode_kor = "순정 SteamVR 펌웨어 (Stock)"
 
+        radio_note = (
+            f"\n  • Radio: {snap.radio_status.label} (교체 안 함 — 그대로 유지)"
+            if (snap is not None and snap.radio_status.version is not None)
+            else ""
+        )
         extra_warn = (
             "\n\n⚠️ 현재 Bootloader 모드이므로 선택한 기종이 실제 연결된 기기와 정확히 일치하는지 반드시 확인하세요!"
             if is_bl
@@ -954,7 +982,8 @@ class MainWindow(QMainWindow):
                 f"대상 기종: {profile.display_name}\n"
                 f"적용 대상: {mode_kor}\n"
                 f"  • iCE40: {ice_fw.name}\n"
-                f"  • App:   {app_fw.name}\n\n"
+                f"  • App:   {app_fw.name}"
+                f"{radio_note}\n\n"
                 "진행 중 USB 케이블을 절대 뽑지 마세요. 시작할까요?" + extra_warn,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,

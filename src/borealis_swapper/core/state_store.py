@@ -17,13 +17,16 @@ from borealis_swapper.core.watchman_hid import DeviceSnapshot
 
 @dataclass(frozen=True)
 class InstalledVerdict:
-    summary: str  # Short headline (e.g. "Borealis e512bd0 + Aurora v2 (절전 활성)")
+    summary: str  # Short headline (e.g. "Borealis e512bd0 + Aurora v2 [Radio: Doorman]")
     mode: str  # "borealis_aurora" | "borealis_no_aurora" | "stock" | "mixed_or_unknown"
     app_label: str
     ice40_label: str
     app_hash_match: str
     ice40_hash_match: str
     power_saving_active: bool
+    radio_kind: str = "unknown"  # "doorman" | "stock" | "custom_or_unknown" | "unknown"
+    radio_label: str = "미확인 (라디오 미응답)"
+    radio_detail: str = ""
 
 
 class StateStore:
@@ -265,6 +268,8 @@ class StateStore:
         ice40_fw_sha256: str,
         commit_sha: str | None = None,
         aurora_tag: str | None = None,
+        radio_version: int | None = None,
+        radio_kind: str = "",
     ) -> None:
         with self._lock:
             dev = self.data.setdefault("devices", {}).setdefault(serial, {})
@@ -276,6 +281,10 @@ class StateStore:
             if ice40_flash_crc32 is not None:
                 dev["last_ice40_flash_crc32"] = f"0x{ice40_flash_crc32:08X}"
                 dev["last_ice40_kind"] = "aurora" if target_mode == "borealis" else "stock"
+            if radio_version is not None:
+                dev["last_radio_version"] = f"0x{radio_version:08X}"
+            if radio_kind:
+                dev["last_radio_kind"] = radio_kind
             history = dev.setdefault("history", [])
             history.insert(
                 0,
@@ -288,6 +297,8 @@ class StateStore:
                     "ice40_flash_crc32": f"0x{ice40_flash_crc32:08X}" if ice40_flash_crc32 is not None else "",
                     "app_fw_sha256": app_fw_sha256,
                     "ice40_fw_sha256": ice40_fw_sha256,
+                    "radio_version": f"0x{radio_version:08X}" if radio_version is not None else "",
+                    "radio_kind": radio_kind,
                 },
             )
             dev["history"] = history[:25]
@@ -353,6 +364,8 @@ class StateStore:
             and (snapshot.beam_status is None or snapshot.beam_status.mode == "on")
         )
 
+        radio = snapshot.radio_status
+
         if snapshot.is_borealis and aurora_detected:
             mode = "borealis_aurora"
             summary = f"{app_label} + {ice40_label}"
@@ -366,6 +379,9 @@ class StateStore:
             mode = "mixed_or_unknown"
             summary = f"혼합 상태: {app_label} + {ice40_label}"
 
+        if radio.version is not None:
+            summary = f"{summary}  [Radio: {radio.short_tag}]"
+
         return InstalledVerdict(
             summary=summary,
             mode=mode,
@@ -374,4 +390,7 @@ class StateStore:
             app_hash_match=app_hash_match,
             ice40_hash_match=ice40_hash_match,
             power_saving_active=power_ok,
+            radio_kind=radio.kind,
+            radio_label=radio.label,
+            radio_detail=radio.detail,
         )

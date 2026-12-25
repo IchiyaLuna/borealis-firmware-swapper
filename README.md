@@ -22,7 +22,7 @@
    - `R_VERSION (0x05)` HWID로 **Vive Tracker 3.0 (`0x840201xx`)** 과 **Valve Index Controller (`0x1108~0x110F`, 좌/우손)** 를 자동 식별해 잘못된 보드/FPGA 파일(`CB132` vs `BG121`) 플래싱을 원천 차단합니다.
 
 3. **설치된 펌웨어 상태 확인 & 해시(CRC-32) 버전 검증**
-   - USB HID 콘솔(`info`, `flash_info`, `schedule beams`, `battery`)과 부팅 로그를 읽어 **Borealis vs 순정**, **Aurora FPGA 적용 여부(`FPGA: Borealis design 2`)**, **온플래시 `application` / `ice40_image` CRC-32**를 검증합니다.
+   - USB HID 콘솔(`info`, `flash_info`, `schedule beams`, `battery`)과 부팅 로그를 읽어 **Borealis vs 순정**, **Aurora FPGA 적용 여부(`FPGA: Borealis design 2`)**, **무선 라디오 펌웨어(순정 Valve/HTC Watchman vs `openhouse` Doorman `0x6A0000xx`)**, **온플래시 `application` / `ice40_image` CRC-32**를 검증합니다.
    - `application` 파티션의 CRC-32는 로컬 빌드 `firmware.bin` CRC-32와 1:1 매칭되어 정확한 Git 커밋 버전까지 표시합니다.
 
 4. **순정 ↔ Borealis+Aurora 원클릭 안전 스왑 (Fail-Closed)**

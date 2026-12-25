@@ -70,6 +70,11 @@ STEAMVR_WINDOWS_PROCESSES: tuple[str, ...] = (
     "vivelink.exe",
     "vivehub.exe",
     "openhouse.exe",
+    "openhouse-installer.exe",
+    "openhouse-updater.exe",
+    "openhouse-overlay.exe",
+    "openhouse-viewer.exe",
+    "doorman-dongle-manager.exe",
     "eoztoolbox.exe",
 )
 
@@ -80,6 +85,11 @@ STEAMVR_LINUX_PROCESSES: tuple[str, ...] = (
     "vrstartup",
     "lighthouse_console",
     "lighthouse_watchman_update",
+    "openhouse-installer",
+    "openhouse-updater",
+    "openhouse-overlay",
+    "openhouse-viewer",
+    "doorman-dongle-manager",
 )
 
 STEAMVR_PROCESS_NAMES: tuple[str, ...] = STEAMVR_WINDOWS_PROCESSES + STEAMVR_LINUX_PROCESSES

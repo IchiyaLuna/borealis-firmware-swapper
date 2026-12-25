@@ -6,6 +6,8 @@ import unittest
 
 from borealis_swapper.core.usb_scanner import (
     BIGSCREEN_VID,
+    STEAMVR_LINUX_PROCESSES,
+    STEAMVR_WINDOWS_PROCESSES,
     VALVE_VID,
     WATCHMAN_V3_APP_PID,
     WATCHMAN_V3_BOOTLOADER_PID,
@@ -208,6 +210,30 @@ class TestUsbInterlock(unittest.TestCase):
         assert rep_full.target_device is not None
         self.assertTrue(rep_full.target_device.has_control_interface)
         self.assertIn("col02", rep_full.target_device.primary_path)
+
+    def test_openhouse_and_doorman_companion_processes_are_monitored(self) -> None:
+        for proc in (
+            "openhouse-installer.exe",
+            "openhouse-updater.exe",
+            "doorman-dongle-manager.exe",
+            "openhouse-overlay.exe",
+        ):
+            self.assertIn(proc, STEAMVR_WINDOWS_PROCESSES)
+        for proc in (
+            "openhouse-installer",
+            "openhouse-updater",
+            "doorman-dongle-manager",
+            "openhouse-overlay",
+        ):
+            self.assertIn(proc, STEAMVR_LINUX_PROCESSES)
+
+        rep = evaluate_interlock(
+            _tracker_interfaces(),
+            process_detector=lambda: ("openhouse-installer.exe",),
+        )
+        self.assertFalse(rep.safe_for_flash)
+        self.assertTrue(rep.steamvr_running)
+        self.assertTrue(any("openhouse-installer.exe" in r for r in rep.block_reasons))
 
 
 if __name__ == "__main__":

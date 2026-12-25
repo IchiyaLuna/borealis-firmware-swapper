@@ -41,7 +41,12 @@ from borealis_swapper.core.fw_format import (
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
 from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock, is_unique_serial
-from borealis_swapper.core.watchman_hid import DeviceSnapshot, WatchmanClient, WatchmanHidError
+from borealis_swapper.core.watchman_hid import (
+    DeviceSnapshot,
+    RadioFirmwareStatus,
+    WatchmanClient,
+    WatchmanHidError,
+)
 
 LogCallback = Callable[[str], None]
 StepCallback = Callable[[int, int, str], None]
@@ -494,6 +499,7 @@ class SwapEngine:
         serial = rep.target_device.serial
         backup_path: Path | None = None
         backup_sha256: str = ""
+        pre_radio: RadioFirmwareStatus | None = None
 
         if rep.safe_mode == "ready_bootloader":
             if not plan.allow_bootloader_entry:
@@ -532,9 +538,10 @@ class SwapEngine:
                     )
                 if is_unique_serial(serial):
                     self.store.record_device_identity(serial, profile.board_type, pre_snap.identity.hwid)
+                pre_radio = pre_snap.radio_status
                 log(
                     f"대상 기기 확인: {pre_snap.identity.label} (S/N {serial}, "
-                    f"HWID 0x{pre_snap.identity.hwid:08X})"
+                    f"HWID 0x{pre_snap.identity.hwid:08X}, Radio: {pre_radio.label})"
                 )
 
                 # 2) Mandatory atomic calibration backup before any flash write (FAIL-CLOSED)
@@ -748,6 +755,12 @@ class SwapEngine:
                     "재스캔 후 `schedule beams` 상태를 확인하세요."
                 )
 
+        post_radio = post_snap.radio_status
+        if pre_radio is not None and pre_radio.version is not None and post_radio.version == pre_radio.version:
+            log(f"라디오 펌웨어 유지 확인 완료: {post_radio.label}")
+        elif post_radio.version is not None:
+            log(f"라디오 펌웨어 확인: {post_radio.label}")
+
         self.store.record_device_swap(
             serial=serial,
             board_type=profile.board_type,
@@ -758,6 +771,8 @@ class SwapEngine:
             ice40_fw_sha256=ice_info.file_sha256,
             commit_sha=plan.commit_sha,
             aurora_tag=plan.aurora_tag,
+            radio_version=post_snap.effective_radio_version,
+            radio_kind=post_radio.kind,
         )
 
         verdict = self.store.resolve_installed_status(post_snap)

@@ -31,6 +31,15 @@ R_COMMAND = 0x16
 R_TEXT = 0x21
 R_TEXT_WHERE = 0x22
 
+# Doorman radio firmware version prefixes (openhouse `src/common/radio_image.hpp`):
+#   - 0x6Axxxxxx: Watchman v3 / nRF52832 family (Index Controller, Vive Tracker 3.0 / 2018, Tundra)
+#   - 0x0Axxxxxx: HTC nRF51822 family (Vive Tracker 1.0, Vive Wand)
+DOORMAN_RADIO_PREFIX_WM3 = 0x6A
+DOORMAN_RADIO_PREFIX_NEO = 0x0A
+# Stock Valve/HTC Watchman radio versions are Unix build timestamps (2014-01-01 .. 2035-01-01)
+_STOCK_RADIO_TS_MIN = 1388534400
+_STOCK_RADIO_TS_MAX = 2051222400
+
 
 class WatchmanHidError(RuntimeError):
     """Raised when HID communication with a Watchman v3 device fails."""
@@ -170,6 +179,85 @@ class BatteryStatus:
 
 
 @dataclass(frozen=True)
+class RadioFirmwareStatus:
+    version: int | None
+    kind: str  # "doorman" | "stock" | "custom_or_unknown" | "unknown"
+    family: str  # "wm3_nrf52" | "neo_nrf51" | ""
+    label: str
+    detail: str
+    short_tag: str
+    build_date_utc: str | None = None
+
+    @property
+    def is_doorman(self) -> bool:
+        return self.kind == "doorman"
+
+    @property
+    def is_stock(self) -> bool:
+        return self.kind == "stock"
+
+
+def classify_radio_version(version: int | None) -> RadioFirmwareStatus:
+    """Classify Watchman radio firmware version as Doorman (openhouse), Stock Valve/HTC, or unknown."""
+    if version is None or version <= 0:
+        return RadioFirmwareStatus(
+            version=None,
+            kind="unknown",
+            family="",
+            label="미확인 (라디오 미응답)",
+            detail="콘솔에서 라디오 버전을 읽지 못했습니다",
+            short_tag="미확인",
+        )
+
+    ver = version & 0xFFFFFFFF
+    prefix = (ver >> 24) & 0xFF
+    if prefix == DOORMAN_RADIO_PREFIX_WM3:
+        rev = ver & 0x00FFFFFF
+        rev_txt = f"rev 0x{rev:04X}" if rev <= 0xFFFF else f"0x{ver:08X}"
+        return RadioFirmwareStatus(
+            version=ver,
+            kind="doorman",
+            family="wm3_nrf52",
+            label=f"Doorman (openhouse, 0x{ver:08X})",
+            detail=f"openhouse Doorman nRF52 프로토콜 ({rev_txt} · 스왑 시 유지됨)",
+            short_tag="Doorman",
+        )
+    if prefix == DOORMAN_RADIO_PREFIX_NEO:
+        rev = ver & 0x00FFFFFF
+        rev_txt = f"rev 0x{rev:04X}" if rev <= 0xFFFF else f"0x{ver:08X}"
+        return RadioFirmwareStatus(
+            version=ver,
+            kind="doorman",
+            family="neo_nrf51",
+            label=f"Doorman (openhouse nRF51, 0x{ver:08X})",
+            detail=f"openhouse Doorman nRF51 프로토콜 ({rev_txt} · 스왑 시 유지됨)",
+            short_tag="Doorman",
+        )
+    if _STOCK_RADIO_TS_MIN <= ver <= _STOCK_RADIO_TS_MAX:
+        try:
+            date_utc = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ver))
+        except (OSError, OverflowError, ValueError):
+            date_utc = "unknown"
+        return RadioFirmwareStatus(
+            version=ver,
+            kind="stock",
+            family="wm3_nrf52",
+            label="순정 Valve/HTC Watchman 라디오",
+            detail=f"버전 0x{ver:08X} ({ver}, 빌드: {date_utc})",
+            short_tag="순정",
+            build_date_utc=date_utc,
+        )
+    return RadioFirmwareStatus(
+        version=ver,
+        kind="custom_or_unknown",
+        family="",
+        label=f"알 수 없는/커스텀 라디오 (0x{ver:08X})",
+        detail=f"버전 0x{ver:08X} ({ver})",
+        short_tag="기타",
+    )
+
+
+@dataclass(frozen=True)
 class DeviceSnapshot:
     serial: str
     usb_path: str
@@ -180,6 +268,7 @@ class DeviceSnapshot:
     aurora_design_log: int | None  # Parsed from boot log "FPGA: Borealis design N"
     beam_status: BeamScheduleStatus | None
     battery: BatteryStatus | None
+    radio_version_log: int | None = None  # Fallback parsed from boot log "[radio] version: N"
 
     @property
     def app_region(self) -> FlashRegionStatus | None:
@@ -192,6 +281,18 @@ class DeviceSnapshot:
     @property
     def is_borealis(self) -> bool:
         return self.console_info.is_borealis
+
+    @property
+    def effective_radio_version(self) -> int | None:
+        if self.console_info.radio_version:
+            return self.console_info.radio_version
+        if self.radio_version_log:
+            return self.radio_version_log
+        return None
+
+    @property
+    def radio_status(self) -> RadioFirmwareStatus:
+        return classify_radio_version(self.effective_radio_version)
 
 
 def parse_version_report(buf: bytes) -> VersionReport:
@@ -223,14 +324,20 @@ def parse_console_info(text: str) -> ConsoleInfoStatus:
     serial_m = re.search(r"S/N:\s*(\S+)", text)
     hwid_m = re.search(r"HWID:\s*0x([0-9a-fA-F]+)", text)
     app_m = re.search(r"App ver:\s*0x([0-9a-fA-F]+).*?git:\s*(\S+)", text)
-    radio_m = re.search(r"Radio ver:\s*0x([0-9a-fA-F]+)", text)
+    radio_m = re.search(r"Radio ver:\s*(?:0x([0-9a-fA-F]+)|(\d+))", text)
     fpga_m = re.search(r"FPGA ver:\s*0x([0-9a-fA-F]+)", text)
+    radio_ver: int | None = None
+    if radio_m:
+        if radio_m.group(1) is not None:
+            radio_ver = int(radio_m.group(1), 16)
+        elif radio_m.group(2) is not None:
+            radio_ver = int(radio_m.group(2), 10)
     return ConsoleInfoStatus(
         serial=serial_m.group(1) if serial_m else None,
         hwid=int(hwid_m.group(1), 16) if hwid_m else None,
         app_version=int(app_m.group(1), 16) if app_m else None,
         git_tag=app_m.group(2) if app_m else None,
-        radio_version=int(radio_m.group(1), 16) if radio_m else None,
+        radio_version=radio_ver,
         fpga_version=int(fpga_m.group(1), 16) if fpga_m else None,
     )
 
@@ -262,6 +369,19 @@ def parse_aurora_design_from_log(text: str) -> int | None:
     matches = re.findall(r"FPGA:\s*Borealis design\s+(\d+)", text)
     if matches:
         return int(matches[-1])
+    return None
+
+
+def parse_radio_version_from_log(text: str) -> int | None:
+    """Parse `[radio] version: <num>` from the retained ring-buffer boot log."""
+    matches = re.findall(r"\[radio\]\s*version:\s*(0x[0-9a-fA-F]+|-?\d+)", text)
+    for raw in reversed(matches):
+        try:
+            val = int(raw, 0) & 0xFFFFFFFF
+        except ValueError:
+            continue
+        if val != 0:
+            return val
     return None
 
 
@@ -483,6 +603,7 @@ class WatchmanClient:
         console_info = parse_console_info(info_text)
         flash_regions = parse_flash_info(flash_text)
         aurora_design = parse_aurora_design_from_log(boot_log)
+        radio_ver_log = parse_radio_version_from_log(boot_log)
 
         if console_info.is_borealis:
             try:
@@ -507,4 +628,5 @@ class WatchmanClient:
             aurora_design_log=aurora_design,
             beam_status=parse_beam_schedule(beams_text) if beams_text else None,
             battery=parse_battery_console(batt_text) if batt_text else None,
+            radio_version_log=radio_ver_log,
         )

@@ -34,7 +34,14 @@ from tests.test_fw_format import make_fake_ice40_fw, make_fake_samg55_app_bin
 
 
 class _MockDeviceState:
-    def __init__(self, hwid: int, app_crc: int, is_borealis: bool, aurora_design: int | None) -> None:
+    def __init__(
+        self,
+        hwid: int,
+        app_crc: int,
+        is_borealis: bool,
+        aurora_design: int | None,
+        radio_version: int = 1545218876,
+    ) -> None:
         self.serial = "LHR-99887766"
         self.hwid = hwid
         self.mode = "ready_app"  # or "ready_bootloader"
@@ -42,6 +49,7 @@ class _MockDeviceState:
         self.ice40_crc = 0x11223344
         self.is_borealis = is_borealis
         self.aurora_design = aurora_design
+        self.radio_version = radio_version
         self.steamvr_running = False
         self.extra_device = False
         self.flashed_targets: list[tuple[str, Path]] = []
@@ -135,7 +143,7 @@ class _MockWatchmanClient:
                 hwid=self.state.hwid,
                 app_version=vr.fw_timestamp,
                 git_tag="borealis" if self.state.is_borealis else "valve-stock",
-                radio_version=1545218876,
+                radio_version=self.state.radio_version,
                 fpga_version=538,
             ),
             flash_regions={
@@ -383,6 +391,35 @@ class TestSwapEngine(unittest.TestCase):
         self.assertEqual(post_flash_polls["remaining_no_mi00"], 0)
         self.assertEqual(post_flash_polls["remaining_read_errors"], 0)
         self.assertTrue(any("핸들 재오픈 재시도" in m for m in logs))
+
+    def test_swap_preserves_and_reports_doorman_radio_firmware(self) -> None:
+        state = _MockDeviceState(
+            hwid=0x84020109,
+            app_crc=crc32_u32(self.stock_raw),
+            is_borealis=False,
+            aurora_design=None,
+            radio_version=0x6A00003F,
+        )
+        engine = self._make_engine(state)
+        logs: list[str] = []
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+                commit_sha="e512bd05a46f8afe37b7b5abf053f6bde6e31f8d",
+                aurora_tag="v0.0.1-fpga",
+            ),
+            log=logs.append,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(res.verdict.radio_kind, "doorman")
+        self.assertIn("[Radio: Doorman]", res.verdict.summary)
+        self.assertTrue(any("라디오 펌웨어 유지 확인 완료" in m and "Doorman" in m for m in logs))
+        saved_dev = self.store.data["devices"][state.serial]
+        self.assertEqual(saved_dev["last_radio_kind"], "doorman")
+        self.assertEqual(saved_dev["last_radio_version"], "0x6A00003F")
 
 
 if __name__ == "__main__":

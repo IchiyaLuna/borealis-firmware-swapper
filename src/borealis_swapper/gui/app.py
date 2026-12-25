@@ -72,6 +72,16 @@ QGroupBox::title {
     font-weight: 700;
     color: #7ee3b4;
 }
+#RadioDoorman {
+    color: #7dd3fc;
+    font-weight: 600;
+}
+#RadioStock {
+    color: #e6ebf5;
+}
+#RadioUnknown {
+    color: #93a1b8;
+}
 QPushButton {
     background-color: #252e40;
     border: 1px solid #3a4760;
