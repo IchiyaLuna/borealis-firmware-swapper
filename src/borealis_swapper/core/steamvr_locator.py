@@ -1,9 +1,8 @@
-"""SteamVR installation locator, `lighthouse_watchman_update` finder, and stock `.fw` scanner."""
+"""SteamVR installation locator, `lighthouse_watchman_update` finder, and fail-closed stock `.fw` scanner."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from dataclasses import dataclass
@@ -144,45 +143,89 @@ def detect_steamvr(override_dir: str | Path | None = None) -> SteamVrInstallatio
     return None
 
 
+_UNIVERSAL_WRONG_APP_HINTS: tuple[str, ...] = (
+    "dongle",
+    "base_station",
+    "basestation",
+    "hmd",
+    "indexhmd",
+    "bootloader",
+    "nrf52",
+    "radio",
+    "gauge",
+    "bq27",
+    "borealis",
+    "aurora",
+    "vive_wand",
+    "vive_controller",
+    "controller_pro",
+    "vive_tracker_pro",
+    "vive_tracker_2",
+    "tracker_2",
+    "tundra",
+    "tl448k6d",
+)
+
+
 def _score_stock_candidate(info: FirmwareInfo, profile: BoardProfile, manifest_hits: set[Path]) -> int:
-    """Score how closely a validated stock `.fw` file matches a target board profile."""
+    """Fail-closed scoring for stock `.fw` auto-discovery.
+
+    Requires BOTH strict structural/architectural validity AND positive board-specific
+    evidence (manifest hit or board-specific filename/path hint). Ambiguous files
+    are rejected (< 0) rather than guessed.
+    """
     if not info.is_valid or info.path is None:
         return -1000
-    if info.is_aurora:
+    # Reject multi-footer images to avoid parser differentials with lighthouse_watchman_update
+    if len(info.footers) != 1:
+        return -1000
+    if info.is_aurora or info.is_borealis_app:
         return -1000
     if info.primary_footer and info.primary_footer.builder_tag.lower() in ("aurora", "borealis"):
         return -1000
 
-    score = 0
     full_lower = info.path.as_posix().lower()
-    if info.path.resolve() in manifest_hits:
-        score += 50
-
-    for hint in profile.stock_manifest_hints:
-        if hint in full_lower:
-            score += 30
+    in_manifest = info.path.resolve() in manifest_hits
+    hint_matches = sum(1 for hint in profile.stock_manifest_hints if hint in full_lower)
 
     if info.target == TARGET_ICE40:
         if info.ice40_header is None:
             return -1000
         if info.ice40_header.part != profile.expected_fpga_part:
             return -1000
-        score += 40
-    elif info.target == TARGET_APPLICATION:
-        # Penalize obviously wrong board names
-        wrong_hints = ("dongle", "base_station", "hmd", "bootloader", "nrf52", "radio")
-        if any(w in full_lower for w in wrong_hints):
+        if any(w in full_lower for w in ("aurora", "borealis", "hmd", "indexhmd", "dongle", "base_station")):
             return -1000
         if profile.board_type == "vive_tracker_ver3" and any(
-            w in full_lower for w in ("knuckles", "index", "tundra")
+            w in full_lower for w in ("knuckles", "indexcontroller", "index_controller", "tundra", "tracker_2", "tracker_pro")
         ):
-            score -= 60
+            return -1000
         if profile.board_type == "index_controller" and any(
-            w in full_lower for w in ("tracker", "tundra", "vive_wand")
+            w in full_lower for w in ("tracker", "tundra", "vive_wand", "vive_controller")
         ):
-            score -= 60
+            return -1000
+        if not in_manifest and hint_matches == 0:
+            return -1000
+        return (50 if in_manifest else 0) + (30 * hint_matches) + 40
 
-    return score
+    if info.target == TARGET_APPLICATION:
+        if not info.vector_table_valid or info.ice40_header is not None:
+            return -1000
+        if any(w in full_lower for w in _UNIVERSAL_WRONG_APP_HINTS):
+            return -1000
+        if profile.board_type == "vive_tracker_ver3" and any(
+            w in full_lower for w in ("knuckles", "indexcontroller", "index_controller", "index")
+        ):
+            return -1000
+        if profile.board_type == "index_controller" and any(
+            w in full_lower for w in ("tracker", "vive_tracker")
+        ):
+            return -1000
+        # FAIL-CLOSED: Never auto-select an application .fw without explicit manifest or board hint!
+        if not in_manifest and hint_matches == 0:
+            return -1000
+        return (50 if in_manifest else 0) + (30 * hint_matches)
+
+    return -1000
 
 
 def _collect_manifest_firmware_paths(steamvr_dir: Path, profile: BoardProfile) -> set[Path]:
@@ -226,20 +269,27 @@ def discover_stock_firmware(
     override_app_fw: str | Path | None = None,
     override_ice40_fw: str | Path | None = None,
 ) -> StockFirmwareSelection:
-    """Locate & validate stock `application` and `ice40` `.fw` files for a board."""
+    """Locate & strictly validate stock `application` and `ice40` `.fw` files for a board."""
     profile = ALL_PROFILES[board_type]
 
-    # 1) Check explicit user overrides first
+    # 1) Check explicit user overrides first (still enforce architecture/target/non-Borealis guards!)
     ov_app: FirmwareInfo | None = None
     ov_ice: FirmwareInfo | None = None
     if override_app_fw and Path(override_app_fw).is_file():
         info = inspect_fw_file(Path(override_app_fw))
-        if info.is_valid and info.target == TARGET_APPLICATION:
+        if (
+            info.is_valid
+            and len(info.footers) == 1
+            and info.target == TARGET_APPLICATION
+            and info.vector_table_valid
+            and not info.is_borealis_app
+        ):
             ov_app = info
     if override_ice40_fw and Path(override_ice40_fw).is_file():
         info = inspect_fw_file(Path(override_ice40_fw))
         if (
             info.is_valid
+            and len(info.footers) == 1
             and info.target == TARGET_ICE40
             and not info.is_aurora
             and info.ice40_header is not None
@@ -294,7 +344,7 @@ def discover_stock_firmware(
             except OSError:
                 continue
             sc = _score_stock_candidate(info, profile, manifest_hits)
-            if sc < 0:
+            if sc <= 0:
                 continue
             ts = info.primary_footer.timestamp_str if info.primary_footer else ""
             if info.target == TARGET_APPLICATION:

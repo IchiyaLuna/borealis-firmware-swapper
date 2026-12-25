@@ -1,7 +1,7 @@
 """Watchman v3 `.fw` firmware container parser, validator, and deterministic packer.
 
 Matches Valve's Watchman v3 footer format and Borealis `scripts/pack_firmware.py` /
-`src/lighthouse/fpga/fpga_load.c` / `src/system/update.c`.
+`src/lighthouse/fpga/fpga_load.c` / `src/system/update.c` / `src/system/startup.c`.
 """
 
 from __future__ import annotations
@@ -32,13 +32,20 @@ TARGET_NAMES = {
     TARGET_RADIO: "radio",
 }
 
+# ATSAMG55G19 Watchman v3 memory map (verified against Borealis linker.ld & flash_regions.c)
+SAMG55_FLASH_APP_START = 0x00412000
+SAMG55_FLASH_APP_END = 0x00444000
+SAMG55_SRAM_START = 0x20000000
+SAMG55_SRAM_END = 0x20028000
+MIN_APP_RAW_SIZE = 264  # 66 Cortex-M4 vector table entries (startup.c)
 MAX_APP_RAW_SIZE = 0x32000  # 200 KB (linker.ld FLASH LENGTH)
 MAX_ICE40_STORED_SIZE = 0x14000  # 80 KB (flash_regions.c R_ICE40)
+MAX_DECOMPRESSED_BYTES = 512 * 1024  # Anti zip-bomb cap
 BRLS_TAG = b"BRLS"
 
 
 class FirmwareFormatError(ValueError):
-    """Raised when a `.fw` image fails structural or CRC integrity checks."""
+    """Raised when a `.fw` image fails structural, architectural, or CRC integrity checks."""
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,8 @@ class FirmwareInfo:
     ice40_header: Ice40HeaderInfo | None
     is_valid: bool
     validation_errors: tuple[str, ...]
+    vector_table_valid: bool = False
+    is_borealis_app: bool = False
 
     @property
     def is_aurora(self) -> bool:
@@ -100,6 +109,71 @@ def crc32_u32(data: bytes) -> int:
 
 def _decode_cstr(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+
+
+def _decompress_bounded(payload: bytes, max_bytes: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+    dobj = zlib.decompressobj()
+    raw = dobj.decompress(payload, max_bytes + 1)
+    if len(raw) > max_bytes or dobj.unconsumed_tail:
+        raise zlib.error(f"Decompressed payload exceeds safety limit ({max_bytes} bytes)")
+    tail = dobj.flush()
+    if len(raw) + len(tail) > max_bytes:
+        raise zlib.error(f"Decompressed payload exceeds safety limit ({max_bytes} bytes)")
+    return raw + tail
+
+
+def validate_samg55_app_binary(raw_bin: bytes) -> tuple[str, ...]:
+    """Validate that a raw application binary has a valid ATSAMG55 Watchman v3 Cortex-M4 vector table."""
+    errors: list[str] = []
+    if len(raw_bin) < MIN_APP_RAW_SIZE:
+        return (
+            f"Application binary too small ({len(raw_bin)}B < {MIN_APP_RAW_SIZE}B vector table minimum)",
+        )
+    if len(raw_bin) > MAX_APP_RAW_SIZE:
+        errors.append(
+            f"Application raw size {len(raw_bin)} exceeds 200 KB limit (0x{MAX_APP_RAW_SIZE:X})"
+        )
+    if raw_bin.startswith(b"\xff\x00Lattice\x00"):
+        return ("Application slot contains a Lattice iCE40 bitstream instead of ARM firmware",)
+
+    sp, reset, nmi, hardfault, memmanage, busfault, usagefault = struct.unpack_from("<7I", raw_bin, 0)
+
+    # Word 0: Initial Main Stack Pointer must be 4-byte aligned inside SAMG55 SRAM (0x20000000..0x20028000)
+    if (sp & 3) != 0 or not (SAMG55_SRAM_START < sp <= SAMG55_SRAM_END):
+        errors.append(
+            f"Invalid SAMG55 initial SP in vector table: 0x{sp:08X} "
+            f"(expected 4-byte aligned in 0x{SAMG55_SRAM_START:08X}..0x{SAMG55_SRAM_END:08X})"
+        )
+
+    # Word 1: Reset_Handler must be a Thumb address inside application flash (0x00412000..0x00443FFF)
+    reset_addr = reset & ~1
+    if (reset & 1) != 1 or not (SAMG55_FLASH_APP_START <= reset_addr < SAMG55_FLASH_APP_END):
+        errors.append(
+            f"Invalid SAMG55 Reset_Handler in vector table: 0x{reset:08X} "
+            f"(expected Thumb addr in 0x{SAMG55_FLASH_APP_START:08X}..0x{SAMG55_FLASH_APP_END - 1:08X})"
+        )
+    elif (reset_addr - SAMG55_FLASH_APP_START) >= len(raw_bin):
+        errors.append(
+            f"Reset_Handler 0x{reset:08X} points past end of binary ({len(raw_bin)} bytes)"
+        )
+
+    # Words 2..6: Core fault handlers must be 0 or valid Thumb addresses inside application flash
+    for name, vec in (
+        ("NMI", nmi),
+        ("HardFault", hardfault),
+        ("MemManage", memmanage),
+        ("BusFault", busfault),
+        ("UsageFault", usagefault),
+    ):
+        if vec == 0:
+            continue
+        addr = vec & ~1
+        if (vec & 1) != 1 or not (SAMG55_FLASH_APP_START <= addr < SAMG55_FLASH_APP_END):
+            errors.append(f"Invalid {name} handler vector: 0x{vec:08X}")
+        elif (addr - SAMG55_FLASH_APP_START) >= len(raw_bin):
+            errors.append(f"{name} handler 0x{vec:08X} points past end of binary")
+
+    return tuple(errors)
 
 
 def _parse_single_footer(footer_bytes: bytes, payload_view: bytes) -> FwFooter:
@@ -152,7 +226,7 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
     file_sha256 = hashlib.sha256(data).hexdigest()
     file_crc32 = crc32_u32(data)
 
-    # Strip one or more trailing 56-byte footers (e.g. installed images get an extra footer)
+    # Strip one or more trailing 56-byte footers (installed flash images can hold an extra footer)
     footers: list[FwFooter] = []
     end = len(data)
     while end >= FOOTER_SIZE and data[end - FOOTER_SIZE : end - FOOTER_SIZE + 4] == FW_MAGIC_BYTES:
@@ -188,7 +262,13 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
             ice40_header=None,
             is_valid=False,
             validation_errors=tuple(errors),
+            vector_table_valid=False,
+            is_borealis_app=False,
         )
+
+    # Detect target mismatch across stacked footers (parser differential defense)
+    if len({f.target for f in footers}) > 1:
+        errors.append("Stacked footers disagree on firmware target")
 
     # Innermost footer describes the firmware image itself
     inner = footers[-1]
@@ -207,7 +287,7 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
         raw = payload
     else:
         try:
-            raw = zlib.decompress(payload)
+            raw = _decompress_bounded(payload)
         except zlib.error as exc:
             errors.append(f"zlib decompression failed: {exc}")
 
@@ -216,11 +296,16 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
     raw_crc32 = crc32_u32(raw) if raw is not None else None
     raw_sha256 = hashlib.sha256(raw).hexdigest() if raw is not None else None
 
-    if target == TARGET_APPLICATION and raw_size is not None:
-        if raw_size == 0 or raw_size > MAX_APP_RAW_SIZE:
-            errors.append(
-                f"Application raw size {raw_size} exceeds 200 KB limit (0x{MAX_APP_RAW_SIZE:X})"
-            )
+    vector_ok = False
+    is_borealis_app = False
+
+    if target == TARGET_APPLICATION and raw is not None:
+        vec_errors = validate_samg55_app_binary(raw)
+        if vec_errors:
+            errors.extend(vec_errors)
+        else:
+            vector_ok = True
+        is_borealis_app = extract_borealis_version_from_bin(raw) is not None
     elif target == TARGET_ICE40:
         if file_size > MAX_ICE40_STORED_SIZE:
             errors.append(
@@ -246,6 +331,8 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
         ice40_header=ice40_header,
         is_valid=len(errors) == 0,
         validation_errors=tuple(errors),
+        vector_table_valid=vector_ok,
+        is_borealis_app=is_borealis_app,
     )
 
 
@@ -260,13 +347,13 @@ def pack_application_fw(
 ) -> bytes:
     """Pack a raw Cortex-M4 application `.bin` into Valve's Watchman `.fw` format.
 
-    Bit-for-bit compatible with Borealis `scripts/pack_firmware.py`.
+    Bit-for-bit compatible with Borealis `scripts/pack_firmware.py`, with strict
+    ATSAMG55 Cortex-M4 vector table verification before packing.
     """
-    if len(raw_bin) == 0:
-        raise FirmwareFormatError("Application binary is empty.")
-    if len(raw_bin) > MAX_APP_RAW_SIZE:
+    vec_errors = validate_samg55_app_binary(raw_bin)
+    if vec_errors:
         raise FirmwareFormatError(
-            f"Application binary is too big ({len(raw_bin)} > {MAX_APP_RAW_SIZE} bytes)."
+            "Refusing to pack invalid SAMG55 application binary: " + "; ".join(vec_errors)
         )
     epoch = int(time.time()) if timestamp_epoch is None else int(timestamp_epoch)
     ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)).encode("ascii")
@@ -286,7 +373,7 @@ def pack_application_fw(
 
 
 def extract_borealis_version_from_bin(raw_bin: bytes) -> int | None:
-    """Best-effort check of a Borealis string marker inside raw application binary."""
+    """Check Borealis firmware markers inside raw application binary."""
     if b"borealis" in raw_bin and re.search(rb"Watchman v3 ", raw_bin):
         return 1
     return None

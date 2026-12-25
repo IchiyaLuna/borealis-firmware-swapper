@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QCloseEvent, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -42,7 +43,13 @@ from borealis_swapper.core.steamvr_locator import (
     detect_steamvr,
     discover_stock_firmware,
 )
-from borealis_swapper.core.swap_engine import SwapPlan, SwapResult
+from borealis_swapper.core.swap_engine import (
+    SwapPlan,
+    SwapResult,
+    _atomic_write_bytes,
+    _atomic_write_text,
+)
+from borealis_swapper.core.usb_scanner import is_unique_serial
 from borealis_swapper.core.watchman_hid import WatchmanClient, WatchmanHidError
 from borealis_swapper.gui.workers import (
     DeviceScanWorker,
@@ -291,6 +298,29 @@ class MainWindow(QMainWindow):
         self.btn_sync_build.setEnabled(not busy)
         self._update_action_buttons()
 
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._swap_worker is not None and self._swap_worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "플래싱 진행 중 — 종료 불가",
+                "펌웨어 스왑(플래싱)이 진행 중입니다.\n"
+                "작업 도중 창을 닫거나 USB를 뽑으면 플래싱이 중단될 수 있습니다. 완료될 때까지 기다려 주세요.",
+            )
+            event.ignore()
+            return
+        if self.busy:
+            reply = QMessageBox.question(
+                self,
+                "작업 진행 중",
+                "동기화/빌드 작업이 진행 중입니다. 정말 종료할까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        event.accept()
+
     def _open_data_folder(self) -> None:
         p = str(self.paths.root)
         if sys.platform.startswith("win"):
@@ -375,14 +405,31 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
         info = inspect_fw_file(Path(file_path))
-        if not info.is_valid or info.target != target:
+        if not info.is_valid or len(info.footers) != 1 or info.target != target:
             QMessageBox.critical(
                 self,
                 "펌웨어 검증 실패",
-                f"선택한 파일이 올바른 {label} `.fw` 파일이 아닙니다.\n"
-                f"감지 타겟: {info.target_name}\n오류: {', '.join(info.validation_errors) or '타겟 불일치'}",
+                f"선택한 파일이 올바른 단일 푸터 {label} `.fw` 파일이 아닙니다.\n"
+                f"감지 타겟: {info.target_name} (푸터 {len(info.footers)}개)\n"
+                f"오류: {', '.join(info.validation_errors) or '타겟/구조 불일치'}",
             )
             return
+        if target == TARGET_APPLICATION:
+            if not info.vector_table_valid:
+                QMessageBox.critical(
+                    self,
+                    "아키텍처 불일치",
+                    "선택한 파일이 유효한 ATSAMG55 Watchman v3 ARM Cortex-M4 펌웨어가 아닙니다.\n"
+                    "nRF52 라디오, Watchman v2 또는 손상된 파일일 수 있어 차단되었습니다.",
+                )
+                return
+            if info.is_borealis_app:
+                QMessageBox.critical(
+                    self,
+                    "순정 펌웨어 아님",
+                    "선택한 파일은 Borealis 펌웨어입니다. 롤백용 순정 SteamVR Application `.fw` 파일을 선택하세요.",
+                )
+                return
         if target == TARGET_ICE40:
             if info.is_aurora:
                 QMessageBox.critical(
@@ -474,23 +521,28 @@ class MainWindow(QMainWindow):
                     f"안전 인터락 통과 — 단일 지원 기기 연결됨: {snap.identity.label}",
                     "다른 SteamVR 장치가 없고 SteamVR도 종료되어 있어 안전하게 스왑할 수 있습니다.",
                 )
-                # Auto-select matching board profile in combo box
+                # Auto-select and lock matching board profile in combo box
                 idx = self.combo_board.findData(snap.identity.profile.board_type)
                 if idx >= 0:
                     self.combo_board.setCurrentIndex(idx)
+                self.combo_board.setEnabled(False)
             else:
+                self.combo_board.setEnabled(True)
                 self._set_banner(
                     "BannerBlocked",
                     f"PoC 미지원 기기 감지: {snap.identity.label}",
                     "현재 PoC는 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 허용합니다.",
                 )
         elif rep.safe_for_flash and rep.safe_mode == "ready_bootloader":
+            self.combo_board.setEnabled(True)
             self._set_banner(
                 "BannerWarn",
                 "Bootloader 복구 모드(28DE:2301) 감지 — 단일 기기 안전 확인됨",
-                "부트로더에서는 기종 자동 식별이 불가합니다. 오른쪽 '대상 보드'에서 정확한 기종을 선택한 뒤 복구 스왑을 진행하세요.",
+                "부트로더에서는 HWID 자동 식별이 불가합니다. 먼저 'Borealis + Aurora 적용'을 선택하면 "
+                "오선택 시에도 핀·FPGA 구동 전 안전하게 부트로더로 복귀해 하드웨어를 보호합니다.",
             )
         else:
+            self.combo_board.setEnabled(True)
             self._set_banner(
                 "BannerBlocked",
                 "플래싱 안전 인터락 차단 중",
@@ -576,12 +628,30 @@ class MainWindow(QMainWindow):
             and Path(aur_entry["path"]).is_file()
         )
 
-        # Stock readiness
+        # Stock readiness (block blind Stock rollback in Bootloader mode unless serial was previously HWID-verified)
         stock_sel = self.stock_cache.get(bt)
         stock_ready = bool(stock_sel and stock_sel.is_complete)
+        stock_allowed_in_mode = True
+        if rep.safe_mode == "ready_bootloader":
+            dev = rep.target_device
+            known_bt = (
+                self.store.get_known_device_board(dev.serial)
+                if (dev is not None and is_unique_serial(dev.serial))
+                else None
+            )
+            stock_allowed_in_mode = known_bt == bt
+            if not stock_allowed_in_mode:
+                self.btn_swap_stock.setToolTip(
+                    "Bootloader 모드에서는 미확인 기기의 순정 크로스플래싱 방지를 위해 잠겨 있습니다. "
+                    "먼저 Borealis로 안전 복구(HWID 검증) 후 순정 롤백을 진행하세요."
+                )
+            else:
+                self.btn_swap_stock.setToolTip("")
+        else:
+            self.btn_swap_stock.setToolTip("")
 
         self.btn_swap_borealis.setEnabled(device_ok and has_lwu and borealis_ready)
-        self.btn_swap_stock.setEnabled(device_ok and has_lwu and stock_ready)
+        self.btn_swap_stock.setEnabled(device_ok and has_lwu and stock_ready and stock_allowed_in_mode)
 
     # ------------------------------------------------------------------ Actions
     def _manual_backup_calibration(self) -> None:
@@ -592,14 +662,16 @@ class MainWindow(QMainWindow):
         try:
             with WatchmanClient.open(dev.primary_path, snap.serial) as cli:
                 comp, text = cli.read_stored_config()
+            sha = hashlib.sha256(comp).hexdigest()
             ts = time.strftime("%Y%m%d-%H%M%S")
-            z_path = self.paths.backups_dir / f"{snap.serial}_{ts}.stored_conf.zlib"
-            j_path = self.paths.backups_dir / f"{snap.serial}_{ts}.stored_conf.json"
-            z_path.write_bytes(comp)
-            j_path.write_text(text, encoding="utf-8")
-            self.store.record_device_backup(snap.serial, j_path)
-            self.append_log(f"캘리브레이션 백업 저장 완료: {j_path}")
-            QMessageBox.information(self, "백업 완료", f"캘리브레이션 JSON이 저장되었습니다:\n{j_path}")
+            safe_sn = "".join(c if c.isalnum() or c in "-_" else "_" for c in snap.serial)
+            z_path = self.paths.backups_dir / f"{safe_sn}_{ts}.stored_conf.zlib"
+            j_path = self.paths.backups_dir / f"{safe_sn}_{ts}.stored_conf.json"
+            _atomic_write_bytes(z_path, comp)
+            _atomic_write_text(j_path, text)
+            self.store.record_device_backup(snap.serial, j_path, backup_sha256=sha)
+            self.append_log(f"캘리브레이션 원자적 백업 저장 완료 (SHA256={sha[:12]}...): {j_path}")
+            QMessageBox.information(self, "백업 완료", f"캘리브레이션 JSON이 안전하게 저장되었습니다:\n{j_path}")
         except (WatchmanHidError, OSError) as exc:
             QMessageBox.critical(self, "백업 실패", str(exc))
 

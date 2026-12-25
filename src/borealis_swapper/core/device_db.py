@@ -40,7 +40,7 @@ VIVE_TRACKER_3 = BoardProfile(
     required_sleep_design=2,
     poc_supported=True,
     sensor_count=20,
-    stock_manifest_hints=("vive_tracker_3", "tracker_3", "840201", "watchman_v3"),
+    stock_manifest_hints=("vive_tracker_3", "tracker_3", "tracker3", "vive_tracker_ver3", "840201"),
 )
 
 INDEX_CONTROLLER = BoardProfile(
@@ -51,7 +51,19 @@ INDEX_CONTROLLER = BoardProfile(
     required_sleep_design=2,
     poc_supported=True,
     sensor_count=23,
-    stock_manifest_hints=("knuckles", "indexcontroller", "index_controller", "110f", "110d"),
+    stock_manifest_hints=(
+        "knuckles",
+        "indexcontroller",
+        "index_controller",
+        "110f",
+        "110e",
+        "110d",
+        "110c",
+        "110b",
+        "110a",
+        "1109",
+        "1108",
+    ),
 )
 
 # Recognized for clear UI feedback, disabled in PoC

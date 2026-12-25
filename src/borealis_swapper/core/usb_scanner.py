@@ -1,10 +1,13 @@
-"""SteamVR USB HID device scanner and strict single-device safety interlock.
+"""SteamVR USB HID device scanner and strict single-device fail-closed safety interlock.
 
 Prevents flashing whenever:
-  - SteamVR (`vrmonitor` / `vrserver`) is running
-  - Zero SteamVR devices are attached
+  - SteamVR (`vrmonitor` / `vrserver` / `vrstartup` / competing Watchman tools) is running
+  - Process verification itself fails (FAIL-CLOSED)
+  - Zero SteamVR/Lighthouse devices are attached
   - More than ONE SteamVR/Lighthouse USB device (HMD, dongle, extra tracker/controller)
     is attached, preventing Issue #8 style accidental overwrites by `lighthouse_watchman_update -bw3/-mw3`.
+  - Two physical devices share a placeholder serial or duplicate interface numbers
+    (refuses to collapse them into one device — FAIL-CLOSED).
 """
 
 from __future__ import annotations
@@ -21,9 +24,23 @@ from typing import Callable, Iterable
 VALVE_VID = 0x28DE
 HTC_VID = 0x0BB4
 BIGSCREEN_VID = 0x35BD
+PIMAX_VID = 0x34A4
+VARJO_VID = 0x3082
 TUNDRA_VID = 0x28DE  # Tundra trackers enumerate under Valve VID 0x28DE
 
-STEAMVR_VIDS: frozenset[int] = frozenset({VALVE_VID, HTC_VID, BIGSCREEN_VID})
+STEAMVR_VIDS: frozenset[int] = frozenset({VALVE_VID, HTC_VID, BIGSCREEN_VID, PIMAX_VID, VARJO_VID})
+
+# Fallback product/manufacturer keywords to catch unlisted Lighthouse VR devices
+STEAMVR_PRODUCT_KEYWORDS: tuple[str, ...] = (
+    "watchman",
+    "lighthouse",
+    "steamvr",
+    "vive tracker",
+    "index controller",
+    "knuckles",
+    "tundra tracker",
+    "bigscreen beyond",
+)
 
 WATCHMAN_V3_APP_PID = 0x2300
 WATCHMAN_V3_BOOTLOADER_PID = 0x2301
@@ -39,13 +56,74 @@ VALVE_PID_NAMES: dict[int, str] = {
     0x261A: "Valve Index HMD",
 }
 
-STEAMVR_PROCESS_NAMES: tuple[str, ...] = (
+STEAMVR_WINDOWS_PROCESSES: tuple[str, ...] = (
     "vrmonitor.exe",
     "vrserver.exe",
     "vrcompositor.exe",
+    "vrstartup.exe",
+    "vrdashboard.exe",
+    "lighthouse_console.exe",
+    "lighthouse_watchman_update.exe",
+    "viveconsole.exe",
+    "vivelink.exe",
+    "vivehub.exe",
+    "openhouse.exe",
+    "eoztoolbox.exe",
+)
+
+STEAMVR_LINUX_PROCESSES: tuple[str, ...] = (
     "vrmonitor",
     "vrserver",
+    "vrcompositor",
+    "vrstartup",
+    "lighthouse_console",
+    "lighthouse_watchman_update",
 )
+
+STEAMVR_PROCESS_NAMES: tuple[str, ...] = STEAMVR_WINDOWS_PROCESSES + STEAMVR_LINUX_PROCESSES
+
+PROCESS_CHECK_FAILED_SENTINEL = "<process-check-failed>"
+
+_NON_UNIQUE_SERIALS: frozenset[str] = frozenset(
+    {
+        "",
+        "?",
+        "none",
+        "null",
+        "unknown",
+        "0",
+        "0000",
+        "00000000",
+        "lhr-00000000",
+        "lhr bl",
+        "lhr-bl",
+        "watchman",
+        "watchman bootloader",
+        "12345678",
+        "ffffffff",
+    }
+)
+
+
+def is_unique_serial(serial: str | None) -> bool:
+    """Return True only if `serial` looks like a genuine unique hardware serial number."""
+    if not serial:
+        return False
+    s = serial.strip().lower()
+    if len(s) < 4 or s in _NON_UNIQUE_SERIALS:
+        return False
+    # Reject trivial repeated-character placeholders like "00000000" or "aaaaaaaa"
+    alnum = re.sub(r"[^a-z0-9]", "", s)
+    if len(alnum) < 4 or len(set(alnum)) <= 1:
+        return False
+    return True
+
+
+def is_steamvr_hid_entry(vid: int, product_string: str = "", manufacturer_string: str = "") -> bool:
+    if vid in STEAMVR_VIDS:
+        return True
+    blob = f"{product_string} {manufacturer_string}".lower()
+    return any(k in blob for k in STEAMVR_PRODUCT_KEYWORDS)
 
 
 @dataclass(frozen=True)
@@ -81,6 +159,10 @@ class UsbSteamVrDevice:
             base = "HTC SteamVR / Vive USB 장치"
         elif self.vid == BIGSCREEN_VID:
             base = "Bigscreen Beyond HMD"
+        elif self.vid == PIMAX_VID:
+            base = "Pimax VR HMD"
+        elif self.vid == VARJO_VID:
+            base = "Varjo VR HMD"
         else:
             base = f"SteamVR USB 장치 ({self.vid:04X}:{self.pid:04X})"
         sn = f" [{self.serial}]" if self.serial and self.serial != "?" else ""
@@ -100,14 +182,12 @@ class InterlockReport:
 
 def _physical_device_key(entry: RawHidEntry) -> str:
     """Group multiple HID interfaces of one physical USB device into a single key."""
-    if entry.serial and entry.serial not in ("?", ""):
-        return f"{entry.vid:04x}:{entry.pid:04x}:{entry.serial}"
-    # Windows HID path: \\?\hid#vid_28de&pid_2300&mi_00#7&123456&0&0000#{...}
+    if is_unique_serial(entry.serial):
+        return f"{entry.vid:04x}:{entry.pid:04x}:{entry.serial.strip()}"
+    # Non-unique/missing serial: NEVER collapse distinct paths blindly.
     norm = entry.path.lower()
     m = re.sub(r"&mi_[0-9a-f]{2}", "", norm)
-    # Strip trailing HID interface GUID and collection suffix if present
     m = re.sub(r"&col[0-9a-f]{2}", "", m)
-    # Linux hidraw: keep sysfs USB device prefix if present
     m = re.sub(r":\d+\.\d+$", "", m)
     return f"{entry.vid:04x}:{entry.pid:04x}:{m}"
 
@@ -120,37 +200,75 @@ def _classify_usb_kind(vid: int, pid: int) -> str:
     return "other_steamvr"
 
 
+def _split_duplicate_interfaces(items: list[RawHidEntry]) -> list[list[RawHidEntry]]:
+    """Fail-closed guard: two entries sharing the same interface_number cannot be one physical device.
+
+    On Windows, a single HID interface can expose multiple collections (`&col01`, `&col02`)
+    on the same interface_number; those share the exact same `&mi_XX` instance prefix except
+    `&colXX`. Distinct physical paths with the same interface_number are split into separate
+    devices so two hardware units with collided/placeholder serials can NEVER be merged.
+    """
+    buckets: list[list[RawHidEntry]] = []
+    for item in items:
+        item_norm_no_col = re.sub(r"&col[0-9a-f]{2}", "", item.path.lower())
+        placed = False
+        for bucket in buckets:
+            same_iface = [x for x in bucket if x.interface_number == item.interface_number]
+            if not same_iface:
+                bucket.append(item)
+                placed = True
+                break
+            # Only allow same interface_number in the same physical device if it's a HID collection
+            # sibling of the exact same Windows HID interface instance (`&colXX` differs only).
+            if any(
+                re.sub(r"&col[0-9a-f]{2}", "", x.path.lower()) == item_norm_no_col
+                and x.path.lower() != item.path.lower()
+                for x in same_iface
+            ):
+                bucket.append(item)
+                placed = True
+                break
+        if not placed:
+            buckets.append([item])
+    return buckets
+
+
 def group_steamvr_devices(entries: Iterable[RawHidEntry]) -> tuple[UsbSteamVrDevice, ...]:
-    """Filter raw HID entries to SteamVR VIDs and deduplicate by physical device."""
+    """Filter raw HID entries to SteamVR devices and deduplicate safely (fail-closed)."""
     grouped: dict[str, list[RawHidEntry]] = {}
     for e in entries:
-        if e.vid not in STEAMVR_VIDS:
+        if not is_steamvr_hid_entry(e.vid, e.product_string, e.manufacturer_string):
             continue
         key = _physical_device_key(e)
         grouped.setdefault(key, []).append(e)
 
     devices: list[UsbSteamVrDevice] = []
-    for key, items in sorted(grouped.items()):
-        # Prefer interface 0 (or -1 on some Windows HID backends) as primary control interface
-        items_sorted = sorted(items, key=lambda x: (0 if x.interface_number in (0, -1) else 1, x.interface_number))
-        first = items_sorted[0]
-        serial = next((x.serial for x in items_sorted if x.serial and x.serial != "?"), "?")
-        product = next((x.product_string for x in items_sorted if x.product_string), "")
-        mfg = next((x.manufacturer_string for x in items_sorted if x.manufacturer_string), "")
-        kind = _classify_usb_kind(first.vid, first.pid)
-        devices.append(
-            UsbSteamVrDevice(
-                device_key=key,
-                vid=first.vid,
-                pid=first.pid,
-                serial=serial,
-                product_string=product,
-                manufacturer_string=mfg,
-                primary_path=first.path,
-                interface_paths=tuple((x.interface_number, x.path) for x in items_sorted),
-                kind=kind,
+    for key, raw_items in sorted(grouped.items()):
+        subgroups = _split_duplicate_interfaces(raw_items)
+        for sub_idx, items in enumerate(subgroups):
+            items_sorted = sorted(
+                items,
+                key=lambda x: (0 if x.interface_number in (0, -1) else 1, x.interface_number, x.path),
             )
-        )
+            first = items_sorted[0]
+            serial = next((x.serial for x in items_sorted if x.serial and x.serial != "?"), "?")
+            product = next((x.product_string for x in items_sorted if x.product_string), "")
+            mfg = next((x.manufacturer_string for x in items_sorted if x.manufacturer_string), "")
+            kind = _classify_usb_kind(first.vid, first.pid)
+            dev_key = key if len(subgroups) == 1 else f"{key}#{sub_idx}"
+            devices.append(
+                UsbSteamVrDevice(
+                    device_key=dev_key,
+                    vid=first.vid,
+                    pid=first.pid,
+                    serial=serial,
+                    product_string=product,
+                    manufacturer_string=mfg,
+                    primary_path=first.path,
+                    interface_paths=tuple((x.interface_number, x.path) for x in items_sorted),
+                    kind=kind,
+                )
+            )
     return tuple(devices)
 
 
@@ -160,7 +278,8 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
         entries: list[RawHidEntry] = []
         for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
             try:
-                uevent = open(f"{h}/device/uevent", encoding="utf-8", errors="replace").read()
+                with open(f"{h}/device/uevent", encoding="utf-8", errors="replace") as f:
+                    uevent = f.read()
             except OSError:
                 continue
             vid = pid = 0
@@ -177,7 +296,7 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
                     serial = line.split("=", 1)[1].strip() or "?"
                 elif line.startswith("HID_NAME="):
                     product = line.split("=", 1)[1].strip()
-            if vid not in STEAMVR_VIDS:
+            if not is_steamvr_hid_entry(vid, product, ""):
                 continue
             try:
                 real = os.path.realpath(f"{h}/device/..")
@@ -207,7 +326,9 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
     out: list[RawHidEntry] = []
     for info in hid.enumerate():
         vid = int(info.get("vendor_id", 0))
-        if vid not in STEAMVR_VIDS:
+        prod = str(info.get("product_string") or "")
+        mfg = str(info.get("manufacturer_string") or "")
+        if not is_steamvr_hid_entry(vid, prod, mfg):
             continue
         p = info.get("path", b"")
         path_str = p.decode("latin1") if isinstance(p, bytes) else str(p)
@@ -216,8 +337,8 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
                 vid=vid,
                 pid=int(info.get("product_id", 0)),
                 serial=str(info.get("serial_number") or "?"),
-                product_string=str(info.get("product_string") or ""),
-                manufacturer_string=str(info.get("manufacturer_string") or ""),
+                product_string=prod,
+                manufacturer_string=mfg,
                 interface_number=int(info.get("interface_number", 0)),
                 path=path_str,
             )
@@ -226,7 +347,7 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
 
 
 def detect_running_steamvr_processes() -> tuple[str, ...]:
-    """Detect whether SteamVR server/monitor processes are currently running."""
+    """Detect competing SteamVR/Watchman processes. Fails CLOSED on subprocess/OS errors."""
     found: list[str] = []
     try:
         if sys.platform.startswith("win"):
@@ -238,8 +359,10 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            if cp.returncode != 0:
+                return (PROCESS_CHECK_FAILED_SENTINEL,)
             lower_out = cp.stdout.lower()
-            for name in ("vrmonitor.exe", "vrserver.exe", "vrcompositor.exe"):
+            for name in STEAMVR_WINDOWS_PROCESSES:
                 if f'"{name}"' in lower_out:
                     found.append(name)
         else:
@@ -250,12 +373,14 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
                 timeout=5,
                 check=False,
             )
+            if cp.returncode != 0:
+                return (PROCESS_CHECK_FAILED_SENTINEL,)
             running = {line.strip().lower() for line in cp.stdout.splitlines()}
-            for name in ("vrmonitor", "vrserver", "vrcompositor"):
+            for name in STEAMVR_LINUX_PROCESSES:
                 if name in running:
                     found.append(name)
-    except OSError:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        return (PROCESS_CHECK_FAILED_SENTINEL,)
     return tuple(found)
 
 
@@ -263,16 +388,23 @@ def evaluate_interlock(
     entries: Iterable[RawHidEntry] | None = None,
     process_detector: Callable[[], tuple[str, ...]] = detect_running_steamvr_processes,
 ) -> InterlockReport:
-    """Evaluate strict single-device + SteamVR-closed safety interlock."""
+    """Evaluate strict single-device + SteamVR-closed fail-closed safety interlock."""
     raw_entries = list(enumerate_raw_hid()) if entries is None else list(entries)
     devices = group_steamvr_devices(raw_entries)
-    procs = process_detector()
+    try:
+        procs = process_detector()
+    except Exception:
+        procs = (PROCESS_CHECK_FAILED_SENTINEL,)
     steamvr_running = len(procs) > 0
 
     reasons: list[str] = []
-    if steamvr_running:
+    if PROCESS_CHECK_FAILED_SENTINEL in procs:
         reasons.append(
-            f"SteamVR 프로세스가 실행 중입니다 ({', '.join(procs)}). 플래싱 전 SteamVR을 완전히 종료해 주세요."
+            "실행 중인 SteamVR/VR 프로세스를 확인하지 못했습니다(Fail-Closed 차단). 관리자 권한 또는 시스템 상태를 확인해 주세요."
+        )
+    elif steamvr_running:
+        reasons.append(
+            f"SteamVR 또는 충돌 가능한 VR 유틸리티가 실행 중입니다 ({', '.join(procs)}). 플래싱 전 모두 종료해 주세요."
         )
 
     if len(devices) == 0:

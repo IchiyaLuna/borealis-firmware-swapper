@@ -398,6 +398,37 @@ class WatchmanClient:
             raise WatchmanHidError(f"읽어온 캘리브레이션 설정 검증 실패: {exc}") from exc
         return compressed, text
 
+    def write_stored_config(self, compressed: bytes) -> None:
+        """Restore a verified zlib-compressed `stored_conf` JSON blob and read back to confirm.
+
+        Matches Watchman v3 / Borealis `src/watchman/stored_config.c` (`R_CONF_START=0x10`,
+        62-byte `R_CONF_PIECE=0x11` chunks, max 8128 bytes).
+        """
+        max_conf_bytes = 0x2000 - 64
+        if not compressed or len(compressed) > max_conf_bytes:
+            raise WatchmanHidError(
+                f"캘리브레이션 복구 데이터 크기가 올바르지 않습니다 ({len(compressed)}B, 최대 {max_conf_bytes}B)."
+            )
+        try:
+            text = zlib.decompress(compressed).decode("utf-8")
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON root must be an object")
+        except (zlib.error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise WatchmanHidError(f"복구할 캘리브레이션 백업 검증 실패: {exc}") from exc
+
+        length = len(compressed)
+        self.set_report(bytes([R_CONF_START, (length >> 8) & 0xFF, length & 0xFF]))
+        for i in range(0, length, 62):
+            chunk = compressed[i : i + 62]
+            padded = chunk + bytes(62 - len(chunk))
+            self.set_report(bytes([R_CONF_PIECE, len(chunk)]) + padded)
+
+        time.sleep(0.25)
+        verify_comp, _verify_text = self.read_stored_config()
+        if verify_comp != compressed:
+            raise WatchmanHidError("캘리브레이션 복구 후 재읽기 검증(바이트 비교)이 일치하지 않습니다.")
+
     def inspect_device(self) -> DeviceSnapshot:
         """Collect complete firmware, partition CRC-32, boot log, and telemetry snapshot."""
         ver = self.read_version()

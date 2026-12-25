@@ -12,7 +12,7 @@ from borealis_swapper.core.steamvr_locator import (
     discover_stock_firmware,
     parse_libraryfolders_vdf,
 )
-from tests.test_fw_format import make_fake_ice40_fw
+from tests.test_fw_format import make_fake_ice40_fw, make_fake_samg55_app_bin
 
 SAMPLE_VDF = r'''
 "libraryfolders"
@@ -45,7 +45,7 @@ class TestSteamVrLocator(unittest.TestCase):
 
             # Stock files for Vive Tracker 3.0 (CB132)
             (fw_dir / "vive_tracker_3_app.fw").write_bytes(
-                pack_application_fw(b"stock-vive3" * 200, timestamp_epoch=1610000000)
+                pack_application_fw(make_fake_samg55_app_bin(b"Valve stock vive3"), timestamp_epoch=1610000000)
             )
             (fw_dir / "vive_tracker_3_ice40.fw").write_bytes(
                 make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
@@ -57,7 +57,7 @@ class TestSteamVrLocator(unittest.TestCase):
 
             # Stock files for Index Controller (BG121) + manifest
             (idx_dir / "knuckles_app.fw").write_bytes(
-                pack_application_fw(b"stock-index" * 200, timestamp_epoch=1697000000)
+                pack_application_fw(make_fake_samg55_app_bin(b"Valve stock index"), timestamp_epoch=1697000000)
             )
             (idx_dir / "knuckles_ice40.fw").write_bytes(
                 make_fake_ice40_fw("iCE40HX8K-BG121", aurora_design=0)

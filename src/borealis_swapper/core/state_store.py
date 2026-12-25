@@ -160,11 +160,44 @@ class StateStore:
         }
         self.save()
 
-    def record_device_backup(self, serial: str, backup_path: Path) -> None:
+    def record_device_identity(self, serial: str, board_type: str, hwid: int) -> None:
+        dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+        dev["board_type"] = board_type
+        dev["hwid"] = f"0x{hwid:08X}"
+        dev["last_seen_at"] = int(time.time())
+        self.save()
+
+    def get_known_device_board(self, serial: str) -> str | None:
+        dev = self.data.get("devices", {}).get(serial)
+        if not isinstance(dev, dict):
+            return None
+        bt = dev.get("board_type")
+        return str(bt) if bt else None
+
+    def record_device_backup(
+        self,
+        serial: str,
+        backup_path: Path,
+        backup_sha256: str = "",
+    ) -> None:
         dev = self.data.setdefault("devices", {}).setdefault(serial, {})
         dev["calibration_backup_path"] = str(backup_path)
+        if backup_sha256:
+            dev["calibration_backup_sha256"] = backup_sha256
         dev["calibration_backed_up_at"] = int(time.time())
         self.save()
+
+    def get_verified_device_backup(self, serial: str) -> tuple[Path | None, str]:
+        dev = self.data.get("devices", {}).get(serial)
+        if not isinstance(dev, dict):
+            return None, ""
+        raw_p = str(dev.get("calibration_backup_path") or "")
+        if not raw_p:
+            return None, ""
+        p = Path(raw_p)
+        if not p.is_file() or p.stat().st_size == 0:
+            return None, ""
+        return p, str(dev.get("calibration_backup_sha256") or "")
 
     def record_device_swap(
         self,

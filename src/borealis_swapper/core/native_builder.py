@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import os
 import re
 import shutil
@@ -27,10 +28,14 @@ from typing import Callable
 
 from borealis_swapper.config import ToolchainSpec, current_toolchain_spec
 from borealis_swapper.core.fw_format import (
+    MAX_APP_RAW_SIZE,
+    SAMG55_FLASH_APP_START,
     FirmwareInfo,
     crc32_u32,
+    extract_borealis_version_from_bin,
     inspect_fw_file,
     pack_application_fw,
+    validate_samg55_app_binary,
 )
 from borealis_swapper.core.github_sync import ProgressCallback, download_file_verified
 
@@ -292,6 +297,41 @@ def _prepare_patched_cmsis(repo_dir: Path, plan: MakefilePlan, cmsis_dir: Path) 
         dst.write_text(text, encoding="utf-8")
 
 
+def validate_linker_script(repo_dir: Path) -> None:
+    """Verify upstream `linker.ld` stays strictly inside SAMG55 application flash (0x00412000, <=200 KB)."""
+    ld_path = repo_dir / "linker.ld"
+    if not ld_path.is_file():
+        raise BuildError(f"Borealis linker.ld를 찾을 수 없습니다: {ld_path}")
+    text = ld_path.read_text(encoding="utf-8", errors="replace")
+    m = re.search(
+        r"FLASH\s*\([^)]*\)\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*LENGTH\s*=\s*(0x[0-9a-fA-F]+|\d+)",
+        text,
+    )
+    if not m:
+        raise BuildError("linker.ld에서 FLASH ORIGIN/LENGTH 정의를 파싱하지 못했습니다.")
+    origin = int(m.group(1), 0)
+    length = int(m.group(2), 0)
+    if origin != SAMG55_FLASH_APP_START:
+        raise BuildError(
+            f"위험: linker.ld FLASH ORIGIN이 0x{origin:08X}입니다 "
+            f"(예상: 0x{SAMG55_FLASH_APP_START:08X}). 부트로더 영역 침범 방지를 위해 빌드를 중단합니다."
+        )
+    if length <= 0 or length > MAX_APP_RAW_SIZE:
+        raise BuildError(
+            f"위험: linker.ld FLASH LENGTH(0x{length:X})가 애플리케이션 영역 한도(0x{MAX_APP_RAW_SIZE:X})를 초과합니다."
+        )
+
+
+def _object_path_for_source(repo_dir: Path, obj_dir: Path, src: Path) -> Path:
+    """Produce a collision-free `.o` path even if two subdirectories contain identical C filenames."""
+    try:
+        rel = src.resolve().relative_to(repo_dir.resolve()).as_posix()
+    except ValueError:
+        rel = src.resolve().as_posix()
+    digest = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:8]
+    return obj_dir / f"{digest}_{src.stem}.o"
+
+
 def build_borealis_firmware(
     repo_dir: Path,
     board_type: str,
@@ -304,9 +344,14 @@ def build_borealis_firmware(
 ) -> BuildArtifact:
     """Compile and pack Borealis application firmware natively without Docker/WSL2/make."""
     epoch = int(time.time()) if build_epoch is None else int(build_epoch)
+    validate_linker_script(repo_dir)
+
     output_dir.mkdir(parents=True, exist_ok=True)
     obj_dir = output_dir / "obj"
     cmsis_dir = output_dir / "cmsis"
+    # Clean stale object files before every build to prevent cross-commit contamination
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True, exist_ok=True)
 
     plan = parse_borealis_makefile(repo_dir)
@@ -344,7 +389,7 @@ def build_borealis_firmware(
     obj_paths: list[Path] = []
     compile_tasks: list[tuple[Path, Path, list[str]]] = []
     for src in all_srcs:
-        obj = obj_dir / (src.stem + ".o")
+        obj = _object_path_for_source(repo_dir, obj_dir, src)
         obj_paths.append(obj)
         extra: list[str] = []
         if src in ours_set:
@@ -441,11 +486,17 @@ def build_borealis_firmware(
     size_summary = cp_size.stdout.strip()
 
     raw_bin = bin_path.read_bytes()
+    vec_errors = validate_samg55_app_binary(raw_bin)
+    if vec_errors:
+        raise BuildError("생성된 firmware.bin 벡터 테이블 검증 실패: " + "; ".join(vec_errors))
+    if extract_borealis_version_from_bin(raw_bin) is None:
+        raise BuildError("생성된 firmware.bin에서 Borealis 펌웨어 시그니처를 확인하지 못했습니다.")
+
     fw_bytes = pack_application_fw(raw_bin, timestamp_epoch=epoch)
     fw_path.write_bytes(fw_bytes)
 
     fw_info = inspect_fw_file(fw_path)
-    if not fw_info.is_valid:
+    if not fw_info.is_valid or len(fw_info.footers) != 1 or not fw_info.vector_table_valid:
         raise BuildError(f"생성된 firmware.fw 검증 실패: {', '.join(fw_info.validation_errors)}")
 
     if log:

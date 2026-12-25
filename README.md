@@ -24,10 +24,12 @@
    - USB HID 콘솔(`info`, `flash_info`, `schedule beams`, `battery`)과 부팅 로그를 읽어 **Borealis vs 순정**, **Aurora FPGA 적용 여부(`FPGA: Borealis design 2`)**, **온플래시 `application` / `ice40_image` CRC-32**를 검증합니다.
    - `application` 파티션의 CRC-32는 로컬 빌드 `firmware.bin` CRC-32와 1:1 매칭되어 정확한 Git 커밋 버전까지 표시합니다.
 
-4. **순정 ↔ Borealis+Aurora 원클릭 안전 스왑**
-   - Windows 레지스트리 및 `libraryfolders.vdf`에서 SteamVR 설치 경로, `lighthouse_watchman_update.exe`, 순정 `.fw` 파일을 자동 탐색(수동 지정 지원 + 무결성/FPGA 패키지 검증).
-   - 스왑 전 트래커 고유 캘리브레이션(`stored_conf`)을 `backups/` 폴더에 자동 백업.
-   - `Bootloader → ice40 → 재부팅 → Bootloader → application → 재부팅 → 사후 CRC-32 검증` 전체 과정을 자동 실행합니다.
+4. **순정 ↔ Borealis+Aurora 원클릭 안전 스왑 (Fail-Closed)**
+   - Windows 레지스트리 및 `libraryfolders.vdf`에서 SteamVR 설치 경로, `lighthouse_watchman_update.exe`, 순정 `.fw` 파일을 자동 탐색하며, **SAMG55 Cortex-M4 벡터 테이블 · 단일 푸터 · 보드별 명시 매칭 · FPGA 패키지(`CB132` vs `BG121`)** 를 엄격 검증합니다.
+   - 스왑 전 트래커 고유 캘리브레이션(`stored_conf`)을 `backups/` 폴더에 **필수 원자적 백업**(실패 시 플래싱 중단)하고, 스왑 후 무결성 유지 여부를 재검증합니다.
+   - **방향별 안전 2단계 순서**:
+     - **Borealis 적용**: `Borealis Application 선행 → 정상 부팅/HWID/CRC-32 검증 → Aurora iCE40` (부트로더 복구에서 기종을 오선택해도 Borealis의 `BOARD_ACCEPTS()`가 핀·FPGA 구동 전 부트로더로 안전 복귀해 잘못된 FPGA 플래싱을 원천 차단)
+     - **순정 롤백**: `Stock iCE40 선행 → HWID 검증 → Stock Application → 사후 CRC-32 & 캘리브레이션 검증` (미확인 Bootloader 기기의 맹목적 순정 롤백 차단)
 
 ## 다운로드 (GitHub Releases)
 

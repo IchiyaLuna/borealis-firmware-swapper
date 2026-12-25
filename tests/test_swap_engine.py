@@ -29,7 +29,7 @@ from borealis_swapper.core.watchman_hid import (
     FlashRegionStatus,
     parse_version_report,
 )
-from tests.test_fw_format import make_fake_ice40_fw
+from tests.test_fw_format import make_fake_ice40_fw, make_fake_samg55_app_bin
 
 
 class _MockDeviceState:
@@ -163,7 +163,7 @@ class TestSwapEngine(unittest.TestCase):
         lwu.write_text("fake", encoding="utf-8")
         self.steamvr = SteamVrInstallation(steamvr_dir=root, lwu_exe=lwu, ld_library_path=None)
 
-        self.borealis_raw = b"Watchman v3 borealis vive3" * 200
+        self.borealis_raw = make_fake_samg55_app_bin(b"Watchman v3 borealis vive3", size=4096)
         self.borealis_app_fw = root / "borealis_vive3.fw"
         self.borealis_app_fw.write_bytes(pack_application_fw(self.borealis_raw, timestamp_epoch=1798049792))
         self.aurora_v3_fw = root / "aurora-vive3.fw"
@@ -171,7 +171,7 @@ class TestSwapEngine(unittest.TestCase):
         self.aurora_idx_fw = root / "aurora-index.fw"
         self.aurora_idx_fw.write_bytes(make_fake_ice40_fw("iCE40HX8K-BG121", aurora_design=2))
 
-        self.stock_raw = b"Valve stock watchman vive3" * 200
+        self.stock_raw = make_fake_samg55_app_bin(b"Valve stock watchman vive3", size=4096)
         self.stock_app_fw = root / "stock_vive3.fw"
         self.stock_app_fw.write_bytes(pack_application_fw(self.stock_raw, timestamp_epoch=1610000000))
         self.stock_ice_fw = root / "stock_ice40_v3.fw"
@@ -247,7 +247,8 @@ class TestSwapEngine(unittest.TestCase):
         self.assertTrue(res1.backup_path.is_file())
         self.assertEqual(res1.verdict.mode, "borealis_aurora")
         self.assertTrue(res1.verdict.power_saving_active)
-        self.assertEqual([t[0] for t in state.flashed_targets], ["ice40", "application"])
+        # Borealis flashes application FIRST (for BOARD_ACCEPTS HWID check), then Aurora ice40!
+        self.assertEqual([t[0] for t in state.flashed_targets], ["application", "ice40"])
 
         # 2) Borealis + Aurora -> Stock rollback
         state.flashed_targets.clear()
@@ -261,6 +262,7 @@ class TestSwapEngine(unittest.TestCase):
         self.assertTrue(res2.success)
         self.assertEqual(res2.verdict.mode, "stock")
         self.assertFalse(res2.verdict.power_saving_active)
+        # Stock rollback flashes stock ice40 FIRST (while Borealis runs cleanly), then stock app!
         self.assertEqual([t[0] for t in state.flashed_targets], ["ice40", "application"])
 
     def test_rejects_wrong_fpga_package_and_wrong_board_and_aurora_on_rollback(self) -> None:

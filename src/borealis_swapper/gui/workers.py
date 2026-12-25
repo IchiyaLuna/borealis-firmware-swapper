@@ -24,7 +24,7 @@ from borealis_swapper.core.native_builder import (
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
 from borealis_swapper.core.swap_engine import SwapEngine, SwapPlan, SwapResult
-from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock
+from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock, is_unique_serial
 from borealis_swapper.core.watchman_hid import DeviceSnapshot, WatchmanClient, WatchmanHidError
 
 
@@ -74,6 +74,16 @@ class DeviceScanWorker(QThread):
                     interlock.target_device.serial,
                 ) as cli:
                     snapshot = cli.inspect_device()
+                if (
+                    snapshot.identity.is_poc_supported
+                    and snapshot.identity.profile is not None
+                    and is_unique_serial(snapshot.serial)
+                ):
+                    self.store.record_device_identity(
+                        snapshot.serial,
+                        snapshot.identity.profile.board_type,
+                        snapshot.identity.hwid,
+                    )
                 verdict = self.store.resolve_installed_status(snapshot)
             except (WatchmanHidError, OSError) as exc:
                 inspect_err = str(exc)

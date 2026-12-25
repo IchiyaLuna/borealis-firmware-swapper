@@ -24,6 +24,21 @@ _AURORA_DIR_ENV = os.environ.get("BOREALIS_TEST_AURORA_DIR")
 AURORA_FIXTURE_DIR = Path(_AURORA_DIR_ENV) if _AURORA_DIR_ENV else None
 
 
+def make_fake_samg55_app_bin(
+    marker: bytes = b"Watchman v3 borealis test",
+    size: int = 2048,
+    sp: int = 0x20027C00,
+    reset: int = 0x00412109,
+    fault: int = 0x00412121,
+) -> bytes:
+    """Build a synthetic binary with a valid ATSAMG55 Watchman v3 Cortex-M4 vector table."""
+    vec_table = bytearray(264)
+    struct.pack_into("<7I", vec_table, 0, sp, reset, fault, fault, fault, fault, fault)
+    body = bytearray(max(0, size - len(vec_table)))
+    body[: len(marker)] = marker
+    return bytes(vec_table) + bytes(body)
+
+
 def make_fake_ice40_fw(part: str = "iCE40HX8K-CB132", aurora_design: int = 0) -> bytes:
     raw = (
         b"\xff\x00Lattice\x00iCEcube2 2017.08.27940\x00"
@@ -51,10 +66,12 @@ def make_fake_ice40_fw(part: str = "iCE40HX8K-CB132", aurora_design: int = 0) ->
 
 class TestFwFormat(unittest.TestCase):
     def test_pack_and_inspect_application_roundtrip(self) -> None:
-        raw = b"\x00\x7c\x02\x20" + b"Watchman v3 borealis test" + b"\xAA" * 1024
+        raw = make_fake_samg55_app_bin(b"Watchman v3 borealis test", size=2048)
         fw = pack_application_fw(raw, timestamp_epoch=1798175000)
         info = inspect_fw_bytes(fw)
-        self.assertTrue(info.is_valid)
+        self.assertTrue(info.is_valid, info.validation_errors)
+        self.assertTrue(info.vector_table_valid)
+        self.assertTrue(info.is_borealis_app)
         self.assertEqual(info.target, TARGET_APPLICATION)
         self.assertEqual(info.raw_size, len(raw))
         self.assertEqual(info.raw_crc32, crc32_u32(raw))
@@ -62,7 +79,7 @@ class TestFwFormat(unittest.TestCase):
         self.assertFalse(info.is_aurora)
 
     def test_corrupted_payload_detected(self) -> None:
-        raw = b"\x11" * 2048
+        raw = make_fake_samg55_app_bin(b"Valve stock test", size=2048)
         fw = bytearray(pack_application_fw(raw, timestamp_epoch=1798175000))
         fw[10] ^= 0xFF
         info = inspect_fw_bytes(bytes(fw))

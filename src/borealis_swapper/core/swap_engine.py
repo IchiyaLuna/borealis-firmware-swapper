@@ -1,7 +1,28 @@
-"""Safety-first firmware swap orchestrator for Borealis + Aurora <-> Stock SteamVR firmware."""
+"""Safety-first, fail-closed firmware swap orchestrator for Borealis + Aurora <-> Stock SteamVR.
+
+Key irreversible-brick defenses:
+  1. Strict binary & architecture validation: SAMG55 Cortex-M4 vector table check,
+     single-footer enforcement, strict target check (never bootloader/radio), Borealis vs
+     Stock binary discrimination, and Lattice iCE40 package match (`CB132` vs `BG121`).
+  2. Direction-optimal two-stage flash ordering:
+     - To Borealis+Aurora: flashes Borealis `application` FIRST (leveraging Borealis's
+       `BOARD_ACCEPTS()` guard that bounces mismatched boards back to bootloader BEFORE
+       driving any pin/charger/FPGA!), verifies `ready_app` + HWID match, and ONLY THEN
+       flashes Aurora `ice40`.
+     - To Stock SteamVR: flashes Stock `ice40` FIRST (while Borealis is running and verified,
+       since Borealis boots cleanly on stock FPGA), verifies `ready_app` + HWID match, and
+       ONLY THEN flashes Stock `application`.
+  3. Blind Bootloader Stock Guard: refuses blind Stock flashing from `ready_bootloader`
+     (`28DE:2301`) unless the device's unique serial was previously HWID-verified in StateStore.
+  4. Fail-closed atomic calibration (`stored_conf`) backup before flashing + post-flash integrity check.
+  5. Zero-TOCTOU interlock re-assertion immediately before every HID reboot and every
+     `lighthouse_watchman_update` invocation.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import subprocess
 import time
@@ -19,7 +40,7 @@ from borealis_swapper.core.fw_format import (
 )
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
-from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock
+from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock, is_unique_serial
 from borealis_swapper.core.watchman_hid import DeviceSnapshot, WatchmanClient, WatchmanHidError
 
 LogCallback = Callable[[str], None]
@@ -57,20 +78,46 @@ class SwapResult:
 
 
 def _default_lwu_runner(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
-    cp = subprocess.run(
-        cmd,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=90,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return cp.returncode, (cp.stdout + "\n" + cp.stderr).strip()
+    try:
+        cp = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return cp.returncode, (cp.stdout + "\n" + cp.stderr).strip()
+    except subprocess.TimeoutExpired as exc:
+        raise SwapError(
+            "lighthouse_watchman_update 응답 시간 초과(90초). "
+            "USB 연결 상태를 확인하고 기기가 Bootloader 모드(빨간 LED 고속 점멸, 28DE:2301)에 있다면 "
+            "재시도로 복구할 수 있습니다."
+        ) from exc
+    except OSError as exc:
+        raise SwapError(f"lighthouse_watchman_update 실행 실패: {exc}") from exc
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    if tmp.read_bytes() != data:
+        tmp.unlink(missing_ok=True)
+        raise OSError(f"백업 파일 쓰기 검증 실패: {path.name}")
+    tmp.replace(path)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    # Verify backup JSON is genuinely readable on disk before replacing
+    json.loads(tmp.read_text(encoding="utf-8"))
+    tmp.replace(path)
 
 
 class SwapEngine:
-    """Executes validated two-stage (`ice40` -> `application`) swaps with backup & CRC verification."""
+    """Executes fail-closed two-stage swaps with HWID guard, atomic backup & CRC verification."""
 
     def __init__(
         self,
@@ -98,9 +145,32 @@ class SwapEngine:
             env["LD_LIBRARY_PATH"] = f"{lp}:{prev}" if prev else lp
         return env
 
-    def _run_lwu(self, args: list[str], log: LogCallback) -> str:
+    def _assert_interlock(self, expected_modes: set[str], stage_label: str) -> InterlockReport:
+        """Re-check single-device + SteamVR-closed interlock immediately before any destructive step."""
+        rep = self.interlock_fn()
+        if not rep.safe_for_flash or rep.target_device is None:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지):\n"
+                + ("\n".join(rep.block_reasons) or "단일 기기 연결이 깨졌습니다.")
+            )
+        if rep.safe_mode not in expected_modes:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 장치 모드 불일치: "
+                f"expected={sorted(expected_modes)}, actual={rep.safe_mode}"
+            )
+        return rep
+
+    def _run_lwu(
+        self,
+        args: list[str],
+        log: LogCallback,
+        expected_modes: set[str],
+        stage_label: str,
+    ) -> str:
         if self.steamvr.lwu_exe is None:
             raise SwapError("lighthouse_watchman_update 실행 파일을 찾을 수 없습니다.")
+        # Zero-TOCTOU gate right before launching lighthouse_watchman_update
+        self._assert_interlock(expected_modes, stage_label)
         cmd = [str(self.steamvr.lwu_exe), *args]
         log(f"$ {' '.join(cmd)}")
         rc, output = self.lwu_runner(cmd, self._lwu_env())
@@ -126,7 +196,7 @@ class SwapEngine:
             rep = self.interlock_fn()
             last_report = rep
             if rep.steamvr_running:
-                raise SwapError("작업 도중 SteamVR이 실행되었습니다! 즉시 중단합니다.")
+                raise SwapError("작업 도중 SteamVR/VR 프로세스가 감지되었습니다! 즉시 중단합니다.")
             if len(rep.devices) > 1:
                 raise SwapError(
                     "작업 도중 다른 SteamVR USB 장치가 추가 연결되었습니다! 안전을 위해 중단합니다."
@@ -142,7 +212,7 @@ class SwapEngine:
         raise SwapError(f"{label} 대기 시간 초과 ({timeout_s:.0f}s): {detail}")
 
     def validate_plan_files(self, plan: SwapPlan) -> tuple[BoardProfile, FirmwareInfo, FirmwareInfo]:
-        """Strictly validate target `.fw` images against the selected board profile & swap mode."""
+        """Strictly validate target `.fw` images against board profile, SAMG55 arch & swap mode."""
         if plan.board_type not in ALL_PROFILES:
             raise SwapError(f"알 수 없는 보드 타겟: {plan.board_type}")
         profile = ALL_PROFILES[plan.board_type]
@@ -161,8 +231,13 @@ class SwapEngine:
         ice_info = inspect_fw_file(plan.ice40_fw_path)
         app_info = inspect_fw_file(plan.app_fw_path)
 
+        # Strict single-footer & target validation for iCE40
         if not ice_info.is_valid:
             raise SwapError(f"iCE40 파일 무결성 오류: {', '.join(ice_info.validation_errors)}")
+        if len(ice_info.footers) != 1:
+            raise SwapError(
+                f"iCE40 파일에 비정상적인 다중 푸터({len(ice_info.footers)}개)가 포함되어 있습니다. 원본 배포 .fw만 허용됩니다."
+            )
         if ice_info.target != TARGET_ICE40:
             raise SwapError(f"iCE40 슬롯에 잘못된 타겟 파일이 지정됨: {ice_info.target_name}")
         if ice_info.ice40_header is None or ice_info.ice40_header.part != profile.expected_fpga_part:
@@ -172,40 +247,115 @@ class SwapEngine:
                 f"선택된 파일은 {got}용입니다."
             )
 
+        # Strict single-footer, SAMG55 vector table & target validation for Application
+        if not app_info.is_valid:
+            raise SwapError(f"Application 파일 무결성 오류: {', '.join(app_info.validation_errors)}")
+        if len(app_info.footers) != 1:
+            raise SwapError(
+                f"Application 파일에 비정상적인 다중 푸터({len(app_info.footers)}개)가 포함되어 있습니다."
+            )
+        if app_info.target != TARGET_APPLICATION:
+            raise SwapError(f"Application 슬롯에 잘못된 타겟 파일이 지정됨: {app_info.target_name}")
+        if not app_info.vector_table_valid or app_info.ice40_header is not None:
+            raise SwapError(
+                "Application 파일이 유효한 ATSAMG55 Watchman v3 ARM Cortex-M4 펌웨어가 아닙니다."
+            )
+
         if plan.target_mode == "borealis":
+            if not app_info.is_borealis_app:
+                raise SwapError(
+                    "Borealis 적용 모드인데 선택된 Application 파일에서 Borealis 시그니처가 확인되지 않습니다."
+                )
             if ice_info.aurora_design < profile.required_sleep_design:
                 raise SwapError(
                     f"Borealis 절전을 위해 Aurora design v{profile.required_sleep_design} 이상이 필요하지만 "
                     f"선택된 FPGA는 v{ice_info.aurora_design}입니다."
                 )
         else:
+            if app_info.is_borealis_app:
+                raise SwapError(
+                    "순정 롤백 모드인데 Borealis Application 펌웨어가 선택되었습니다! 순정 SteamVR .fw 파일을 선택해 주세요."
+                )
             if ice_info.is_aurora:
                 raise SwapError(
                     "순정 롤백 모드인데 Aurora 패치 FPGA 파일이 선택되었습니다! 순정 iCE40 .fw 파일을 선택해 주세요."
                 )
 
-        if not app_info.is_valid:
-            raise SwapError(f"Application 파일 무결성 오류: {', '.join(app_info.validation_errors)}")
-        if app_info.target != TARGET_APPLICATION:
-            raise SwapError(f"Application 슬롯에 잘못된 타겟 파일이 지정됨: {app_info.target_name}")
-
         return profile, ice_info, app_info
 
-    def _enter_bootloader(self, report: InterlockReport, log: LogCallback) -> None:
+    def _enter_bootloader(self, report: InterlockReport, log: LogCallback) -> InterlockReport:
         if report.safe_mode == "ready_bootloader":
+            verified = self._assert_interlock({"ready_bootloader"}, "Bootloader 상태 확인")
             log("장치가 이미 Bootloader 모드(28DE:2301)입니다.")
-            return
-        assert report.target_device is not None
+            return verified
+        verified = self._assert_interlock({"ready_app"}, "Bootloader 진입 요청")
+        assert verified.target_device is not None
         log("부트로더 진입 요청 중 (HID R_COMMAND=2)...")
         try:
-            with self.client_factory(report.target_device.primary_path, report.target_device.serial) as cli:
+            with self.client_factory(verified.target_device.primary_path, verified.target_device.serial) as cli:
                 cli.restart(bootloader=True)
         except (WatchmanHidError, OSError) as exc:
             log(f"HID 부트로더 요청 실패({exc}), `lighthouse_watchman_update -bw3`로 대체 시도...")
-            self._run_lwu(["-bw3"], log)
+            self._run_lwu(["-bw3"], log, {"ready_app"}, "Bootloader 전환 (-bw3)")
 
-        self._wait_for_mode({"ready_bootloader"}, timeout_s=15.0, log=log, label="Bootloader 진입")
+        bl_rep = self._wait_for_mode({"ready_bootloader"}, timeout_s=15.0, log=log, label="Bootloader 진입")
         log("Bootloader 모드(28DE:2301) 진입 확인 완료.")
+        return bl_rep
+
+    def _backup_calibration_fail_closed(
+        self,
+        cli: WatchmanClient,
+        serial: str,
+        log: LogCallback,
+    ) -> tuple[Path, str]:
+        """Atomically back up `stored_conf` before flashing. Fails CLOSED if no backup is available."""
+        try:
+            comp, text = cli.read_stored_config()
+            sha = hashlib.sha256(comp).hexdigest()
+            ts_tag = time.strftime("%Y%m%d-%H%M%S")
+            self.paths.backups_dir.mkdir(parents=True, exist_ok=True)
+            safe_sn = "".join(c if c.isalnum() or c in "-_" else "_" for c in serial)
+            z_path = self.paths.backups_dir / f"{safe_sn}_{ts_tag}.stored_conf.zlib"
+            j_path = self.paths.backups_dir / f"{safe_sn}_{ts_tag}.stored_conf.json"
+            _atomic_write_bytes(z_path, comp)
+            _atomic_write_text(j_path, text)
+            self.store.record_device_backup(serial, j_path, backup_sha256=sha)
+            log(f"캘리브레이션 원자적 백업 완료 ({len(comp)}B zlib, SHA256={sha[:12]}...) → {j_path.name}")
+            return j_path, sha
+        except (WatchmanHidError, OSError, ValueError) as exc:
+            # Only allow continuing if a previously verified backup for THIS exact unique serial exists!
+            if is_unique_serial(serial):
+                existing_path, existing_sha = self.store.get_verified_device_backup(serial)
+                if existing_path is not None:
+                    log(
+                        f"경고: 실시간 캘리브레이션 읽기 실패({exc}) — "
+                        f"기존 검증 백업({existing_path.name})이 존재하여 진행합니다."
+                    )
+                    return existing_path, existing_sha
+            raise SwapError(
+                f"캘리브레이션(stored_conf) 백업 실패로 플래싱을 중단합니다(Fail-Closed): {exc}\n"
+                "기기의 고유 캘리브레이션 보호를 위해 백업 없이는 플래싱을 진행하지 않습니다."
+            ) from exc
+
+    def _verify_live_hwid(
+        self,
+        rep: InterlockReport,
+        expected_profile: BoardProfile,
+        serial_hint: str,
+        stage_label: str,
+    ) -> DeviceSnapshot:
+        assert rep.target_device is not None
+        with self.client_factory(rep.target_device.primary_path, serial_hint) as cli:
+            snap = cli.inspect_device()
+        if snap.identity.profile is None or snap.identity.profile.board_type != expected_profile.board_type:
+            raise SwapError(
+                f"[{stage_label}] 하드웨어 HWID 불일치! "
+                f"실제 기기는 '{snap.identity.label}' (0x{snap.identity.hwid:08X}) 이지만 "
+                f"선택된 타겟은 '{expected_profile.display_name}' 입니다."
+            )
+        if is_unique_serial(snap.serial):
+            self.store.record_device_identity(snap.serial, expected_profile.board_type, snap.identity.hwid)
+        return snap
 
     def execute_swap(
         self,
@@ -213,7 +363,7 @@ class SwapEngine:
         log: LogCallback,
         step_cb: StepCallback | None = None,
     ) -> SwapResult:
-        """Run the complete validated swap flow (interlock -> backup -> ice40 -> app -> verify)."""
+        """Run the complete fail-closed swap flow with optimal stage order & post-flash checks."""
         total_steps = 6
 
         def emit(step: int, title: str) -> None:
@@ -224,19 +374,39 @@ class SwapEngine:
         # 1) Pre-flight safety & image verification
         emit(1, "사전 안전 인터락 및 펌웨어 파일 무결성 검증")
         profile, ice_info, app_info = self.validate_plan_files(plan)
-        rep = self.interlock_fn()
-        if not rep.safe_for_flash or rep.target_device is None:
-            raise SwapError("안전 인터락 차단:\n" + "\n".join(rep.block_reasons))
+        rep = self._assert_interlock({"ready_app", "ready_bootloader"}, "사전 점검")
+        assert rep.target_device is not None
 
         serial = rep.target_device.serial
         backup_path: Path | None = None
+        backup_sha256: str = ""
 
         if rep.safe_mode == "ready_bootloader":
             if not plan.allow_bootloader_entry:
                 raise SwapError(
                     "장치가 이미 Bootloader 모드(28DE:2301)입니다. 복구 플래싱 옵션을 명시적으로 확인해 주세요."
                 )
-            log(f"Bootloader 복구 모드로 진행합니다 (선택 보드: {profile.display_name}).")
+            # CRITICAL FAILSAFE: Never allow blind Stock flashing from Bootloader unless this exact
+            # unique serial was previously HWID-verified as `profile.board_type` in StateStore!
+            if plan.target_mode == "stock":
+                known_board = self.store.get_known_device_board(serial) if is_unique_serial(serial) else None
+                if known_board != profile.board_type:
+                    raise SwapError(
+                        "Bootloader 모드(28DE:2301)에서는 HWID를 직접 읽을 수 없어 미확인 기기의 순정 롤백을 차단합니다!\n"
+                        "순정 펌웨어는 보드 불일치 시 배터리 충전 전압(4.40V vs 4.32V) 및 FPGA 패키지(CB132 vs BG121) 오동작 위험이 있습니다.\n"
+                        "안전 복구 절차: 먼저 'Borealis + Aurora 적용'으로 복구하세요 "
+                        "(Borealis는 핀/FPGA 구동 전 HWID를 자동 검증해 오선택 시 안전하게 Bootloader로 복귀합니다). "
+                        "정상 부팅 확인 후 순정 롤백을 진행할 수 있습니다."
+                    )
+            log(
+                f"Bootloader 복구 모드로 진행합니다 (선택 보드: {profile.display_name}, "
+                f"모드: {plan.target_mode})."
+            )
+            emit(2, "Bootloader 모드 — 기존 캘리브레이션 백업 확인")
+            if is_unique_serial(serial):
+                backup_path, backup_sha256 = self.store.get_verified_device_backup(serial)
+                if backup_path:
+                    log(f"기존 캘리브레이션 백업 확인됨: {backup_path.name}")
         else:
             with self.client_factory(rep.target_device.primary_path, serial) as cli:
                 pre_snap = cli.inspect_device()
@@ -246,85 +416,175 @@ class SwapEngine:
                         f"보드 불일치! 연결된 기기는 '{pre_snap.identity.label}' 이지만 "
                         f"선택된 타겟은 '{profile.display_name}' 입니다."
                     )
+                if is_unique_serial(serial):
+                    self.store.record_device_identity(serial, profile.board_type, pre_snap.identity.hwid)
                 log(
                     f"대상 기기 확인: {pre_snap.identity.label} (S/N {serial}, "
                     f"HWID 0x{pre_snap.identity.hwid:08X})"
                 )
 
-                # 2) Automatic calibration backup before any flash write
-                emit(2, "트래커 고유 캘리브레이션(stored_conf) 자동 백업")
-                try:
-                    comp, text = cli.read_stored_config()
-                    ts_tag = time.strftime("%Y%m%d-%H%M%S")
-                    self.paths.backups_dir.mkdir(parents=True, exist_ok=True)
-                    z_path = self.paths.backups_dir / f"{serial}_{ts_tag}.stored_conf.zlib"
-                    j_path = self.paths.backups_dir / f"{serial}_{ts_tag}.stored_conf.json"
-                    z_path.write_bytes(comp)
-                    j_path.write_text(text, encoding="utf-8")
-                    backup_path = j_path
-                    self.store.record_device_backup(serial, j_path)
-                    log(f"캘리브레이션 백업 완료 ({len(comp)}B zlib) → {j_path.name}")
-                except WatchmanHidError as exc:
-                    log(f"경고: 캘리브레이션 백업 건너뜀 ({exc})")
+                # 2) Mandatory atomic calibration backup before any flash write (FAIL-CLOSED)
+                emit(2, "트래커 고유 캘리브레이션(stored_conf) 필수 원자적 백업")
+                backup_path, backup_sha256 = self._backup_calibration_fail_closed(cli, serial, log)
 
-        if rep.safe_mode == "ready_bootloader":
-            emit(2, "Bootloader 모드 — 캘리브레이션 백업 생략")
+        # 3 & 4) Direction-optimal two-stage flashing
+        if plan.target_mode == "borealis":
+            # STAGE A: Flash Borealis APPLICATION FIRST!
+            # Borealis checks BOARD_ACCEPTS(identity_hwid()) BEFORE driving any pin/PMIC/FPGA.
+            # If the user selected the wrong board in bootloader recovery, the device bounces
+            # cleanly back to bootloader (28DE:2301) and we ABORT before touching iCE40 FPGA!
+            emit(3, f"Borealis Application 선행 플래싱 및 HWID 부팅 검증 ({plan.app_fw_path.name})")
+            self._enter_bootloader(rep, log)
+            self._run_lwu(
+                [
+                    "-mw3",
+                    "--via-bootloader",
+                    "--force-update",
+                    "--target=application",
+                    str(plan.app_fw_path),
+                ],
+                log,
+                expected_modes={"ready_bootloader"},
+                stage_label="Borealis Application 플래싱",
+            )
+            log("Borealis Application 플래싱 완료. 정상 부팅 및 HWID 일치 확인 대기 중...")
+            self.sleep_fn(2.0)
+            after_app = self._wait_for_mode(
+                {"ready_app", "ready_bootloader"},
+                timeout_s=25.0,
+                log=log,
+                label="Borealis Application 부팅 확인",
+            )
+            if after_app.safe_mode != "ready_app":
+                raise SwapError(
+                    "안전 차단: Borealis Application 플래싱 후 장치가 정상 부팅하지 않고 Bootloader(28DE:2301)로 복귀했습니다!\n"
+                    "이는 선택한 보드 타겟과 실제 기기의 HWID가 불일치하여 Borealis의 BOARD_ACCEPTS()가 "
+                    "핀·FPGA 구동 전 장치를 안전하게 보호했을 가능성이 높습니다.\n"
+                    "잘못된 FPGA(CB132/BG121)가 구워지지 않도록 iCE40 단계를 중단했습니다. 올바른 기종을 선택해 다시 시도하세요."
+                )
+            mid_snap = self._verify_live_hwid(after_app, profile, serial, "Borealis 선행 부팅 HWID 검증")
+            serial = mid_snap.serial
+            if not mid_snap.is_borealis:
+                raise SwapError(
+                    "안전 차단: Application 플래싱 후 장치가 Borealis로 부팅되지 않았습니다! "
+                    "Aurora iCE40 플래싱을 중단합니다."
+                )
+            if (
+                mid_snap.app_region is not None
+                and app_info.raw_crc32 is not None
+                and mid_snap.app_region.crc32 != app_info.raw_crc32
+            ):
+                raise SwapError(
+                    f"안전 차단: 선행 Borealis Application CRC-32 불일치 "
+                    f"(expected=0x{app_info.raw_crc32:08X}, on-flash=0x{mid_snap.app_region.crc32:08X}). "
+                    "Aurora iCE40 플래싱을 중단합니다."
+                )
+            log(
+                f"Borealis 선행 부팅 · HWID · CRC-32 일치 확인 완료 ({mid_snap.identity.label}, S/N {serial}). "
+                "이제 안전하게 Aurora iCE40 FPGA를 적용합니다."
+            )
 
-        # 3) Flash iCE40 FPGA
-        emit(3, f"iCE40 FPGA 플래싱 ({plan.ice40_fw_path.name})")
-        self._enter_bootloader(rep, log)
-        self._run_lwu(
-            [
-                "-mw3",
-                "--via-bootloader",
-                "--force-update",
-                "--target=ice40",
-                str(plan.ice40_fw_path),
-            ],
-            log,
-        )
-        log("iCE40 플래싱 완료. 장치 재부팅 대기 중...")
-        self.sleep_fn(1.5)
-        after_ice = self._wait_for_mode(
-            {"ready_app", "ready_bootloader"},
-            timeout_s=20.0,
-            log=log,
-            label="iCE40 플래싱 후 재연결",
-        )
+            # STAGE B: Flash Aurora iCE40 FPGA ONLY AFTER hardware HWID is confirmed!
+            emit(4, f"Aurora iCE40 FPGA 플래싱 ({plan.ice40_fw_path.name})")
+            self._enter_bootloader(after_app, log)
+            self._run_lwu(
+                [
+                    "-mw3",
+                    "--via-bootloader",
+                    "--force-update",
+                    "--target=ice40",
+                    str(plan.ice40_fw_path),
+                ],
+                log,
+                expected_modes={"ready_bootloader"},
+                stage_label="Aurora iCE40 FPGA 플래싱",
+            )
+        else:
+            # ROLLBACK TO STOCK:
+            # STAGE A: Flash Stock iCE40 FPGA FIRST (while Borealis is still on flash; Borealis
+            # cleanly boots with Stock FPGA, avoiding ever booting Stock App on Aurora FPGA).
+            emit(3, f"순정 iCE40 FPGA 선행 플래싱 ({plan.ice40_fw_path.name})")
+            self._enter_bootloader(rep, log)
+            self._run_lwu(
+                [
+                    "-mw3",
+                    "--via-bootloader",
+                    "--force-update",
+                    "--target=ice40",
+                    str(plan.ice40_fw_path),
+                ],
+                log,
+                expected_modes={"ready_bootloader"},
+                stage_label="순정 iCE40 FPGA 플래싱",
+            )
+            log("순정 iCE40 플래싱 완료. 장치 재부팅 대기 중...")
+            self.sleep_fn(1.5)
+            after_ice = self._wait_for_mode(
+                {"ready_app", "ready_bootloader"},
+                timeout_s=20.0,
+                log=log,
+                label="순정 iCE40 플래싱 후 재연결",
+            )
+            if after_ice.safe_mode == "ready_app":
+                mid_snap = self._verify_live_hwid(after_ice, profile, serial, "순정 FPGA 적용 후 HWID 검증")
+                serial = mid_snap.serial
 
-        # 4) Flash Application firmware
-        emit(4, f"Application 펌웨어 플래싱 ({plan.app_fw_path.name})")
-        self._enter_bootloader(after_ice, log)
-        self._run_lwu(
-            [
-                "-mw3",
-                "--via-bootloader",
-                "--force-update",
-                "--target=application",
-                str(plan.app_fw_path),
-            ],
-            log,
-        )
+            # STAGE B: Flash Stock Application firmware
+            emit(4, f"순정 Application 펌웨어 플래싱 ({plan.app_fw_path.name})")
+            self._enter_bootloader(after_ice, log)
+            self._run_lwu(
+                [
+                    "-mw3",
+                    "--via-bootloader",
+                    "--force-update",
+                    "--target=application",
+                    str(plan.app_fw_path),
+                ],
+                log,
+                expected_modes={"ready_bootloader"},
+                stage_label="순정 Application 플래싱",
+            )
 
-        # 5) Wait for normal app boot
+        # 5) Wait for final normal app boot
         emit(5, "장치 정상 부팅 및 USB 재연결 대기")
         self.sleep_fn(2.0)
-        after_app = self._wait_for_mode(
+        final_rep = self._wait_for_mode(
             {"ready_app"},
             timeout_s=25.0,
             log=log,
-            label="Application 플래싱 후 정상 부팅",
+            label="최종 정상 부팅",
         )
-        assert after_app.target_device is not None
+        assert final_rep.target_device is not None
         self.sleep_fn(1.0)  # Let FPGA boot & sensors settle
 
-        # 6) Post-flash CRC-32 & mode verification
-        emit(6, "플래싱 결과 해시(CRC-32) 및 절전 상태 사후 검증")
-        with self.client_factory(after_app.target_device.primary_path, serial) as cli:
+        # 6) Post-flash CRC-32, HWID, mode & calibration verification
+        emit(6, "플래싱 결과 해시(CRC-32) · 캘리브레이션 · 절전 상태 사후 검증")
+        warnings: list[str] = []
+        with self.client_factory(final_rep.target_device.primary_path, serial) as cli:
             post_snap = cli.inspect_device()
             serial = post_snap.serial
 
-        warnings: list[str] = []
+            # Verify calibration is still readable & unchanged after swap
+            try:
+                post_comp, _post_text = cli.read_stored_config()
+                post_sha = hashlib.sha256(post_comp).hexdigest()
+                if backup_sha256 and post_sha != backup_sha256:
+                    warnings.append(
+                        f"주의: 스왑 전후 stored_conf 해시가 다릅니다 "
+                        f"(전={backup_sha256[:10]}..., 후={post_sha[:10]}...). 백업 파일이 보관되어 있습니다."
+                    )
+                else:
+                    log(f"캘리브레이션(stored_conf) 무결성 유지 확인 완료 (SHA256={post_sha[:12]}...).")
+            except WatchmanHidError as exc:
+                warnings.append(
+                    f"주의: 스왑 후 stored_conf 확인 실패({exc}). backups 폴더의 백업을 확인하세요."
+                )
+
+        if post_snap.identity.profile is None or post_snap.identity.profile.board_type != profile.board_type:
+            raise SwapError(
+                f"사후 검증 실패: 보드 HWID 불일치 ({post_snap.identity.label} != {profile.display_name})"
+            )
+
         want_borealis = plan.target_mode == "borealis"
         if post_snap.is_borealis != want_borealis:
             raise SwapError(

@@ -185,6 +185,29 @@ def read_local_commit_meta(repo_dir: Path) -> RemoteCommitInfo | None:
     return None
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Safely extract a zip archive while blocking Zip-Slip path traversal and symlink entries."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = dest_dir.resolve()
+    for member in zf.infolist():
+        # Block POSIX symlinks inside archives (mode 0120000)
+        unix_mode = (member.external_attr >> 16) & 0o170000
+        if unix_mode == 0o120000:
+            raise SyncError(f"압축 파일 내 심볼릭 링크가 차단되었습니다: {member.filename}")
+        rel = Path(member.filename)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise SyncError(f"압축 파일 경로 이탈(Zip-Slip)이 차단되었습니다: {member.filename}")
+        target = (dest_dir / rel).resolve()
+        if target != root_resolved and root_resolved not in target.parents:
+            raise SyncError(f"압축 파일 경로 이탈(Zip-Slip)이 차단되었습니다: {member.filename}")
+        if member.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member) as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=256 * 1024)
+
+
 def _write_local_commit_meta(repo_dir: Path, commit: RemoteCommitInfo) -> None:
     (repo_dir / COMMIT_META_FILE).write_text(
         json.dumps(
@@ -275,7 +298,7 @@ def sync_borealis_source(
         )
         extract_root = Path(tmpdir) / "extracted"
         with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(extract_root)
+            _safe_extract_zip(zf, extract_root)
 
         top_dirs = [p for p in extract_root.iterdir() if p.is_dir()]
         if len(top_dirs) != 1:
@@ -348,15 +371,28 @@ def sync_aurora_fpga(
             progress=progress,
         )
 
-    # Extract non-macOS metadata files cleanly
+    # Extract non-macOS metadata files cleanly with Zip-Slip & collision guards
+    seen_names: set[str] = set()
     with zipfile.ZipFile(zip_dest) as zf:
         for member in zf.infolist():
             if member.is_dir():
                 continue
-            parts = Path(member.filename).parts
+            unix_mode = (member.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise SyncError(f"Aurora 아카이브 내 심볼릭 링크 차단: {member.filename}")
+            rel = Path(member.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise SyncError(f"Aurora 아카이브 경로 이탈 차단: {member.filename}")
+            parts = rel.parts
             if any(p == "__MACOSX" or p.startswith("._") for p in parts):
                 continue
-            out_path = target_dir / Path(member.filename).name
+            leaf = rel.name
+            if not leaf or leaf in (".", ".."):
+                continue
+            if leaf in seen_names:
+                raise SyncError(f"Aurora 아카이브에 중복 파일명이 존재합니다: {leaf}")
+            seen_names.add(leaf)
+            out_path = target_dir / leaf
             out_path.write_bytes(zf.read(member))
 
     # Validate PoC board Aurora bitstreams strictly
@@ -366,9 +402,9 @@ def sync_aurora_fpga(
         if not fw_path.is_file():
             raise SyncError(f"Aurora 아카이브에 필수 파일 누락: {profile.aurora_filename}")
         info = inspect_fw_file(fw_path)
-        if not info.is_valid:
+        if not info.is_valid or len(info.footers) != 1:
             raise SyncError(
-                f"{profile.aurora_filename} 무결성 검사 실패: {', '.join(info.validation_errors)}"
+                f"{profile.aurora_filename} 무결성 검사 실패: {', '.join(info.validation_errors) or '비정상 푸터 구조'}"
             )
         if info.target != TARGET_ICE40:
             raise SyncError(f"{profile.aurora_filename}은 iCE40 타겟이 아닙니다 ({info.target_name}).")
