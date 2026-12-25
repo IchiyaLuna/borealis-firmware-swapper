@@ -235,18 +235,27 @@ def ensure_toolchain(
     staging.mkdir(parents=True, exist_ok=True)
 
     skip_top = {"docs", "samples", "share"}
+    staging_resolved = staging.resolve()
     try:
         if spec.archive_type == "zip":
             with zipfile.ZipFile(archive_path) as zf:
                 members = zf.infolist()
                 total = len(members)
                 for idx, member in enumerate(members, 1):
-                    parts = Path(member.filename).parts
+                    unix_mode = (member.external_attr >> 16) & 0o170000
+                    if unix_mode == 0o120000:
+                        raise BuildError(f"툴체인 아카이브 내 심볼릭 링크 차단: {member.filename}")
+                    raw_rel = Path(member.filename)
+                    if raw_rel.is_absolute() or ".." in raw_rel.parts:
+                        raise BuildError(f"툴체인 아카이브 경로 이탈(Zip-Slip) 차단: {member.filename}")
+                    parts = raw_rel.parts
                     # Strip top-level folder (ATfE-23.1.0-...)
                     rel_parts = parts[1:] if len(parts) > 1 else parts
                     if not rel_parts or rel_parts[0] in skip_top:
                         continue
-                    target = staging.joinpath(*rel_parts)
+                    target = staging.joinpath(*rel_parts).resolve()
+                    if target != staging_resolved and staging_resolved not in target.parents:
+                        raise BuildError(f"툴체인 아카이브 경로 이탈(Zip-Slip) 차단: {member.filename}")
                     if member.is_dir():
                         target.mkdir(parents=True, exist_ok=True)
                     else:
@@ -411,6 +420,7 @@ def build_borealis_firmware(
             cwd=str(repo_dir),
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             creationflags=cflags_creation,
         )
@@ -460,6 +470,7 @@ def build_borealis_firmware(
         cwd=str(repo_dir),
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         creationflags=cflags_creation,
     )
@@ -470,6 +481,7 @@ def build_borealis_firmware(
         [str(toolchain.objcopy), "-O", "binary", str(elf_path), str(bin_path)],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         creationflags=cflags_creation,
     )
@@ -480,6 +492,7 @@ def build_borealis_firmware(
         [str(toolchain.size), str(elf_path)],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         creationflags=cflags_creation,
     )

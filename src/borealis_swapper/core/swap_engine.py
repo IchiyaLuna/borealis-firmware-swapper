@@ -84,6 +84,7 @@ def _default_lwu_runner(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
             env=env,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=90,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -380,6 +381,7 @@ class SwapEngine:
         max_attempts: int = 10,
         retry_delay_s: float = 0.75,
         also_read_conf: bool = False,
+        abort_on_bootloader: bool = False,
     ) -> tuple[InterlockReport, DeviceSnapshot, str, tuple[bytes, str] | None, str | None]:
         """Inspect a freshly rebooted Watchman v3 device with handle-reopen & USB re-enumeration.
 
@@ -393,14 +395,20 @@ class SwapEngine:
 
         rep = initial_rep
         last_err: Exception | None = None
+        wait_modes = {"ready_app", "ready_bootloader"} if abort_on_bootloader else {"ready_app"}
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 rep = self._wait_for_mode(
-                    {"ready_app"},
+                    wait_modes,
                     timeout_s=10.0,
                     log=log,
                     label=f"{stage_label} USB 재확인",
                 )
+                if abort_on_bootloader and rep.safe_mode == "ready_bootloader":
+                    raise SwapError(
+                        f"[{stage_label}] 장치가 정상 부팅을 유지하지 못하고 Bootloader(28DE:2301)로 복귀했습니다! "
+                        "하드웨어 보호를 위해 다음 단계를 중단합니다."
+                    )
             candidates = self._candidate_hid_paths(rep, include_non_zero=(attempt >= 3))
             for cand_path in candidates:
                 try:
@@ -440,6 +448,8 @@ class SwapEngine:
         serial_hint: str,
         stage_label: str,
         log: LogCallback,
+        *,
+        abort_on_bootloader: bool = False,
     ) -> tuple[InterlockReport, DeviceSnapshot, str]:
         fresh_rep, snap, working_path, _conf, _conf_err = self._inspect_live_device_with_retry(
             rep,
@@ -449,6 +459,7 @@ class SwapEngine:
             settle_before_s=0.8,
             max_attempts=10,
             retry_delay_s=0.75,
+            abort_on_bootloader=abort_on_bootloader,
         )
         if snap.identity.profile is None or snap.identity.profile.board_type != expected_profile.board_type:
             raise SwapError(
@@ -566,7 +577,12 @@ class SwapEngine:
                     "잘못된 FPGA(CB132/BG121)가 구워지지 않도록 iCE40 단계를 중단했습니다. 올바른 기종을 선택해 다시 시도하세요."
                 )
             after_app, mid_snap, working_path = self._verify_live_hwid(
-                after_app, profile, serial, "Borealis 선행 부팅 HWID 검증", log
+                after_app,
+                profile,
+                serial,
+                "Borealis 선행 부팅 HWID 검증",
+                log,
+                abort_on_bootloader=True,
             )
             serial = mid_snap.serial
             if not mid_snap.is_borealis:

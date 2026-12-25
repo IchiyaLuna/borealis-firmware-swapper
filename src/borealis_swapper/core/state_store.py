@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import os
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,10 +27,11 @@ class InstalledVerdict:
 
 
 class StateStore:
-    """Thread-safe-on-write atomic JSON store for Borealis Swapper."""
+    """Thread-safe atomic JSON store for Borealis Swapper."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._lock = threading.RLock()
         self.data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -49,28 +54,67 @@ class StateStore:
         }
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.path)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self.data, indent=2, ensure_ascii=False)
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.path.parent,
+                    prefix=f".{self.path.stem}_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf:
+                    tmp_path = Path(tf.name)
+                    tf.write(payload)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                # Brief retry for transient Windows Defender / indexer file locks on replace
+                for attempt in range(4):
+                    try:
+                        os.replace(tmp_path, self.path)
+                        tmp_path = None
+                        break
+                    except PermissionError:
+                        if attempt == 3:
+                            raise
+                        time.sleep(0.05)
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+
+    def get_source_info(self) -> dict[str, Any]:
+        with self._lock:
+            src = self.data.get("borealis_source", {})
+            return copy.deepcopy(src) if isinstance(src, dict) else {}
+
+    def get_aurora_info(self) -> dict[str, Any]:
+        with self._lock:
+            aur = self.data.get("aurora_release", {})
+            return copy.deepcopy(aur) if isinstance(aur, dict) else {}
 
     def set_steamvr_dir(self, steamvr_dir: str) -> None:
-        self.data["steamvr_dir"] = steamvr_dir
-        self.save()
+        with self._lock:
+            self.data["steamvr_dir"] = steamvr_dir
+            self.save()
 
     def get_steamvr_dir(self) -> str:
-        return str(self.data.get("steamvr_dir") or "")
+        with self._lock:
+            return str(self.data.get("steamvr_dir") or "")
 
     def record_source(self, commit_sha: str, commit_epoch: int, message: str, method: str) -> None:
-        self.data["borealis_source"] = {
-            "commit_sha": commit_sha,
-            "short_sha": commit_sha[:7],
-            "commit_epoch": commit_epoch,
-            "message": message,
-            "method": method,
-            "synced_at": int(time.time()),
-        }
-        self.save()
+        with self._lock:
+            self.data["borealis_source"] = {
+                "commit_sha": commit_sha,
+                "short_sha": commit_sha[:7],
+                "commit_epoch": commit_epoch,
+                "message": message,
+                "method": method,
+                "synced_at": int(time.time()),
+            }
+            self.save()
 
     def record_aurora(
         self,
@@ -80,15 +124,16 @@ class StateStore:
         extracted_dir: Path,
         files_meta: dict[str, dict[str, Any]],
     ) -> None:
-        self.data["aurora_release"] = {
-            "tag_name": tag_name,
-            "asset_name": asset_name,
-            "asset_sha256": asset_sha256,
-            "extracted_dir": str(extracted_dir),
-            "files": files_meta,
-            "synced_at": int(time.time()),
-        }
-        self.save()
+        with self._lock:
+            self.data["aurora_release"] = {
+                "tag_name": tag_name,
+                "asset_name": asset_name,
+                "asset_sha256": asset_sha256,
+                "extracted_dir": str(extracted_dir),
+                "files": copy.deepcopy(files_meta),
+                "synced_at": int(time.time()),
+            }
+            self.save()
 
     def record_build(
         self,
@@ -101,50 +146,55 @@ class StateStore:
         app_raw_crc32: int,
         fw_sha256: str,
     ) -> None:
-        builds = self.data.setdefault("builds", {}).setdefault(board_type, [])
-        entry = {
-            "board_type": board_type,
-            "commit_sha": commit_sha,
-            "short_sha": commit_sha[:7],
-            "build_epoch": build_epoch,
-            "fw_path": str(fw_path),
-            "bin_path": str(bin_path),
-            "app_raw_size": app_raw_size,
-            "app_raw_crc32": f"0x{app_raw_crc32:08X}",
-            "fw_sha256": fw_sha256,
-            "built_at": int(time.time()),
-        }
-        # Keep newest build first; deduplicate by (commit_sha, app_raw_crc32)
-        builds = [
-            b
-            for b in builds
-            if not (b.get("commit_sha") == commit_sha and b.get("app_raw_crc32") == entry["app_raw_crc32"])
-        ]
-        builds.insert(0, entry)
-        self.data["builds"][board_type] = builds[:20]
-        self.save()
+        with self._lock:
+            builds = self.data.setdefault("builds", {}).setdefault(board_type, [])
+            entry = {
+                "board_type": board_type,
+                "commit_sha": commit_sha,
+                "short_sha": commit_sha[:7],
+                "build_epoch": build_epoch,
+                "fw_path": str(fw_path),
+                "bin_path": str(bin_path),
+                "app_raw_size": app_raw_size,
+                "app_raw_crc32": f"0x{app_raw_crc32:08X}",
+                "fw_sha256": fw_sha256,
+                "built_at": int(time.time()),
+            }
+            # Keep newest build first; deduplicate by (commit_sha, app_raw_crc32)
+            builds = [
+                b
+                for b in builds
+                if not (b.get("commit_sha") == commit_sha and b.get("app_raw_crc32") == entry["app_raw_crc32"])
+            ]
+            builds.insert(0, entry)
+            self.data["builds"][board_type] = builds[:20]
+            self.save()
 
     def latest_build(self, board_type: str) -> dict[str, Any] | None:
-        builds = self.data.get("builds", {}).get(board_type, [])
-        return builds[0] if builds else None
+        with self._lock:
+            builds = self.data.get("builds", {}).get(board_type, [])
+            return copy.deepcopy(builds[0]) if builds else None
 
     def find_build_by_crc32(self, board_type: str, crc32: int) -> dict[str, Any] | None:
-        needle = f"0x{crc32:08x}"
-        for b in self.data.get("builds", {}).get(board_type, []):
-            if str(b.get("app_raw_crc32", "")).lower() == needle:
-                return b
-        return None
+        with self._lock:
+            needle = f"0x{crc32:08x}"
+            for b in self.data.get("builds", {}).get(board_type, []):
+                if str(b.get("app_raw_crc32", "")).lower() == needle:
+                    return copy.deepcopy(b)
+            return None
 
     def set_stock_override(self, board_type: str, app_fw: str, ice40_fw: str) -> None:
-        self.data.setdefault("stock_overrides", {})[board_type] = {
-            "app_fw": app_fw,
-            "ice40_fw": ice40_fw,
-        }
-        self.save()
+        with self._lock:
+            self.data.setdefault("stock_overrides", {})[board_type] = {
+                "app_fw": app_fw,
+                "ice40_fw": ice40_fw,
+            }
+            self.save()
 
     def get_stock_override(self, board_type: str) -> tuple[str, str]:
-        ov = self.data.get("stock_overrides", {}).get(board_type, {})
-        return str(ov.get("app_fw") or ""), str(ov.get("ice40_fw") or "")
+        with self._lock:
+            ov = self.data.get("stock_overrides", {}).get(board_type, {})
+            return str(ov.get("app_fw") or ""), str(ov.get("ice40_fw") or "")
 
     def record_stock_hashes(
         self,
@@ -153,26 +203,29 @@ class StateStore:
         app_fw_sha256: str,
         ice40_fw_sha256: str,
     ) -> None:
-        self.data.setdefault("stock_hashes", {})[board_type] = {
-            "app_raw_crc32": f"0x{app_raw_crc32:08X}" if app_raw_crc32 is not None else "",
-            "app_fw_sha256": app_fw_sha256,
-            "ice40_fw_sha256": ice40_fw_sha256,
-        }
-        self.save()
+        with self._lock:
+            self.data.setdefault("stock_hashes", {})[board_type] = {
+                "app_raw_crc32": f"0x{app_raw_crc32:08X}" if app_raw_crc32 is not None else "",
+                "app_fw_sha256": app_fw_sha256,
+                "ice40_fw_sha256": ice40_fw_sha256,
+            }
+            self.save()
 
     def record_device_identity(self, serial: str, board_type: str, hwid: int) -> None:
-        dev = self.data.setdefault("devices", {}).setdefault(serial, {})
-        dev["board_type"] = board_type
-        dev["hwid"] = f"0x{hwid:08X}"
-        dev["last_seen_at"] = int(time.time())
-        self.save()
+        with self._lock:
+            dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+            dev["board_type"] = board_type
+            dev["hwid"] = f"0x{hwid:08X}"
+            dev["last_seen_at"] = int(time.time())
+            self.save()
 
     def get_known_device_board(self, serial: str) -> str | None:
-        dev = self.data.get("devices", {}).get(serial)
-        if not isinstance(dev, dict):
-            return None
-        bt = dev.get("board_type")
-        return str(bt) if bt else None
+        with self._lock:
+            dev = self.data.get("devices", {}).get(serial)
+            if not isinstance(dev, dict):
+                return None
+            bt = dev.get("board_type")
+            return str(bt) if bt else None
 
     def record_device_backup(
         self,
@@ -180,24 +233,26 @@ class StateStore:
         backup_path: Path,
         backup_sha256: str = "",
     ) -> None:
-        dev = self.data.setdefault("devices", {}).setdefault(serial, {})
-        dev["calibration_backup_path"] = str(backup_path)
-        if backup_sha256:
-            dev["calibration_backup_sha256"] = backup_sha256
-        dev["calibration_backed_up_at"] = int(time.time())
-        self.save()
+        with self._lock:
+            dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+            dev["calibration_backup_path"] = str(backup_path)
+            if backup_sha256:
+                dev["calibration_backup_sha256"] = backup_sha256
+            dev["calibration_backed_up_at"] = int(time.time())
+            self.save()
 
     def get_verified_device_backup(self, serial: str) -> tuple[Path | None, str]:
-        dev = self.data.get("devices", {}).get(serial)
-        if not isinstance(dev, dict):
-            return None, ""
-        raw_p = str(dev.get("calibration_backup_path") or "")
-        if not raw_p:
-            return None, ""
-        p = Path(raw_p)
-        if not p.is_file() or p.stat().st_size == 0:
-            return None, ""
-        return p, str(dev.get("calibration_backup_sha256") or "")
+        with self._lock:
+            dev = self.data.get("devices", {}).get(serial)
+            if not isinstance(dev, dict):
+                return None, ""
+            raw_p = str(dev.get("calibration_backup_path") or "")
+            if not raw_p:
+                return None, ""
+            p = Path(raw_p)
+            if not p.is_file() or p.stat().st_size == 0:
+                return None, ""
+            return p, str(dev.get("calibration_backup_sha256") or "")
 
     def record_device_swap(
         self,
@@ -211,43 +266,45 @@ class StateStore:
         commit_sha: str | None = None,
         aurora_tag: str | None = None,
     ) -> None:
-        dev = self.data.setdefault("devices", {}).setdefault(serial, {})
-        dev["board_type"] = board_type
-        dev["last_mode"] = target_mode
-        dev["last_swap_at"] = int(time.time())
-        if app_crc32 is not None:
-            dev["last_app_crc32"] = f"0x{app_crc32:08X}"
-        if ice40_flash_crc32 is not None:
-            dev["last_ice40_flash_crc32"] = f"0x{ice40_flash_crc32:08X}"
-            dev["last_ice40_kind"] = "aurora" if target_mode == "borealis" else "stock"
-        history = dev.setdefault("history", [])
-        history.insert(
-            0,
-            {
-                "at": int(time.time()),
-                "mode": target_mode,
-                "commit_sha": commit_sha or "",
-                "aurora_tag": aurora_tag or "",
-                "app_crc32": f"0x{app_crc32:08X}" if app_crc32 is not None else "",
-                "ice40_flash_crc32": f"0x{ice40_flash_crc32:08X}" if ice40_flash_crc32 is not None else "",
-                "app_fw_sha256": app_fw_sha256,
-                "ice40_fw_sha256": ice40_fw_sha256,
-            },
-        )
-        dev["history"] = history[:25]
-        self.save()
+        with self._lock:
+            dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+            dev["board_type"] = board_type
+            dev["last_mode"] = target_mode
+            dev["last_swap_at"] = int(time.time())
+            if app_crc32 is not None:
+                dev["last_app_crc32"] = f"0x{app_crc32:08X}"
+            if ice40_flash_crc32 is not None:
+                dev["last_ice40_flash_crc32"] = f"0x{ice40_flash_crc32:08X}"
+                dev["last_ice40_kind"] = "aurora" if target_mode == "borealis" else "stock"
+            history = dev.setdefault("history", [])
+            history.insert(
+                0,
+                {
+                    "at": int(time.time()),
+                    "mode": target_mode,
+                    "commit_sha": commit_sha or "",
+                    "aurora_tag": aurora_tag or "",
+                    "app_crc32": f"0x{app_crc32:08X}" if app_crc32 is not None else "",
+                    "ice40_flash_crc32": f"0x{ice40_flash_crc32:08X}" if ice40_flash_crc32 is not None else "",
+                    "app_fw_sha256": app_fw_sha256,
+                    "ice40_fw_sha256": ice40_fw_sha256,
+                },
+            )
+            dev["history"] = history[:25]
+            self.save()
 
     def resolve_installed_status(self, snapshot: DeviceSnapshot) -> InstalledVerdict:
         """Cross-reference live HID snapshot against build/stock CRC-32 & Aurora state."""
-        board_type = snapshot.identity.profile.board_type if snapshot.identity.profile else ""
-        app_reg = snapshot.app_region
-        ice_reg = snapshot.ice40_region
-        dev_rec = self.data.get("devices", {}).get(snapshot.serial, {})
+        with self._lock:
+            board_type = snapshot.identity.profile.board_type if snapshot.identity.profile else ""
+            app_reg = snapshot.app_region
+            ice_reg = snapshot.ice40_region
+            dev_rec = copy.deepcopy(self.data.get("devices", {}).get(snapshot.serial, {}))
+            matched_build = self.find_build_by_crc32(board_type, app_reg.crc32) if (board_type and app_reg) else None
+            stock_crc = str(self.data.get("stock_hashes", {}).get(board_type, {}).get("app_raw_crc32", "")).lower()
 
-        # 1) Application verdict via `info` + exact on-flash CRC-32 match
+            # 1) Application verdict via `info` + exact on-flash CRC-32 match
         app_crc_hex = f"0x{app_reg.crc32:08X}" if app_reg else "미확인"
-        matched_build = self.find_build_by_crc32(board_type, app_reg.crc32) if (board_type and app_reg) else None
-        stock_crc = str(self.data.get("stock_hashes", {}).get(board_type, {}).get("app_raw_crc32", "")).lower()
 
         if snapshot.is_borealis:
             if matched_build:

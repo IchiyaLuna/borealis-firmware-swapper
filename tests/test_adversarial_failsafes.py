@@ -26,21 +26,24 @@ from __future__ import annotations
 import json
 import struct
 import tempfile
+import threading
 import unittest
 import zipfile
 import zlib
 from pathlib import Path
 
-from borealis_swapper.config import AppPaths
+from borealis_swapper.config import AppPaths, resource_path
 from borealis_swapper.core.fw_format import (
     FOOTER_STRUCT,
     FW_MAGIC,
+    MAX_FW_FILE_SIZE,
     TARGET_APPLICATION,
     TARGET_BOOTLOADER,
     TARGET_RADIO,
     FirmwareFormatError,
     crc32_u32,
     inspect_fw_bytes,
+    inspect_fw_file,
     pack_application_fw,
 )
 from borealis_swapper.core.github_sync import SyncError, _safe_extract_zip
@@ -49,6 +52,7 @@ from borealis_swapper.core.native_builder import (
     _object_path_for_source,
     validate_linker_script,
 )
+from borealis_swapper.core.single_instance import SingleInstanceGuard
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation, discover_stock_firmware
 from borealis_swapper.core.swap_engine import SwapEngine, SwapError, SwapPlan
@@ -533,6 +537,140 @@ class TestAdversarialFailsafes(unittest.TestCase):
             with zipfile.ZipFile(evil_zip) as zf:
                 with self.assertRaisesRegex(SyncError, "Zip-Slip"):
                     _safe_extract_zip(zf, Path(td) / "out")
+
+    # ------------------------------------------------------------------ 8. Single-Instance, Thread-Safety, OOM & Icon
+    def test_single_instance_guard_blocks_second_instance_until_released(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_dir = Path(td)
+            g1 = SingleInstanceGuard("BorealisTestSingleInstance_v1", lock_dir)
+            g2 = SingleInstanceGuard("BorealisTestSingleInstance_v1", lock_dir)
+            try:
+                self.assertTrue(g1.acquire())
+                self.assertFalse(g2.acquire(), "Second instance MUST be blocked while first is active!")
+                g1.release()
+                self.assertTrue(g2.acquire(), "Second instance MUST succeed once first releases lock!")
+            finally:
+                g1.release()
+                g2.release()
+
+    def test_state_store_concurrent_writes_stay_atomic_and_valid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td) / "state.json")
+            errors: list[Exception] = []
+
+            def writer(tid: int) -> None:
+                try:
+                    for i in range(15):
+                        store.record_device_identity(f"LHR-{tid:02d}{i:04d}", "vive_tracker_ver3", 0x84020109)
+                        store.record_build(
+                            board_type="vive_tracker_ver3",
+                            commit_sha=f"{tid:02x}{i:05x}" + "a" * 33,
+                            build_epoch=1798049792 + i,
+                            fw_path=Path(td) / "fw.fw",
+                            bin_path=Path(td) / "fw.bin",
+                            app_raw_size=1024,
+                            app_raw_crc32=0x10000000 + tid * 100 + i,
+                            fw_sha256="cc" * 32,
+                        )
+                        _ = store.get_source_info()
+                        _ = store.get_aurora_info()
+                        _ = store.latest_build("vive_tracker_ver3")
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=writer, args=(t,)) for t in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+
+            self.assertEqual(errors, [])
+            reloaded = json.loads((Path(td) / "state.json").read_text(encoding="utf-8"))
+            self.assertIsInstance(reloaded, dict)
+            self.assertIn("devices", reloaded)
+            self.assertIn("builds", reloaded)
+
+    def test_oversized_fw_file_rejected_before_oom_and_bootloader_bounce_during_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            huge = root / "huge_fake.fw"
+            huge.write_bytes(b"\x00" * (MAX_FW_FILE_SIZE + 16))
+            info = inspect_fw_file(huge)
+            self.assertFalse(info.is_valid)
+            self.assertTrue(any("허용 한도" in e for e in info.validation_errors))
+
+            # Verify bootloader bounce during post-flash HID retry aborts before touching iCE40!
+            paths = AppPaths(root=root / "data")
+            paths.ensure_dirs()
+            store = StateStore(paths.state_db_path)
+            lwu = root / "lighthouse_watchman_update.exe"
+            lwu.write_text("fake", encoding="utf-8")
+            steamvr = SteamVrInstallation(steamvr_dir=root, lwu_exe=lwu, ld_library_path=None)
+
+            borealis_v3 = root / "borealis_vive3.fw"
+            borealis_v3.write_bytes(
+                pack_application_fw(make_fake_samg55_app_bin(b"Watchman v3 borealis vive3"), timestamp_epoch=1798049792)
+            )
+            aurora_v3 = root / "aurora-vive3.fw"
+            aurora_v3.write_bytes(make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=2))
+
+            state = _MockDeviceState(0x84020109, 0x11111111, False, None)
+            after_app_flashed = {"done": False}
+
+            class _BounceOnRetryClient(_MockWatchmanClient):
+                def inspect_device(self):
+                    if after_app_flashed["done"]:
+                        # First post-flash inspect fails transiently, then device bounces to bootloader!
+                        state.mode = "ready_bootloader"
+                        raise WatchmanHidError("HID GET 0x05 응답 없음: read error")
+                    return super().inspect_device()
+
+            def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+                if "--target=application" in cmd:
+                    state.flashed_targets.append(("application", Path(cmd[-1])))
+                    state.mode = "ready_app"
+                    after_app_flashed["done"] = True
+                elif "--target=ice40" in cmd:
+                    state.flashed_targets.append(("ice40", Path(cmd[-1])))
+                return 0, "OK"
+
+            engine = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=state.interlock,
+                client_factory=lambda _p, _s: _BounceOnRetryClient(state),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_runner,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaisesRegex(SwapError, "Bootloader\\(28DE:2301\\)로 복귀"):
+                engine.execute_swap(
+                    SwapPlan("borealis", "vive_tracker_ver3", aurora_v3, borealis_v3),
+                    log=lambda _m: None,
+                )
+            self.assertEqual([t[0] for t in state.flashed_targets], ["application"])
+
+    def test_exe_icon_assets_are_valid_multiresolution_ico_and_png(self) -> None:
+        ico_path = resource_path("assets/borealis_swapper.ico")
+        png_path = resource_path("assets/borealis_swapper.png")
+        self.assertTrue(ico_path.is_file(), f"Missing EXE icon: {ico_path}")
+        self.assertTrue(png_path.is_file(), f"Missing PNG icon: {png_path}")
+
+        ico_bytes = ico_path.read_bytes()
+        reserved, ico_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
+        self.assertEqual((reserved, ico_type), (0, 1))
+        self.assertGreaterEqual(count, 6)
+        sizes = set()
+        for i in range(count):
+            w, h = struct.unpack_from("<BB", ico_bytes, 6 + i * 16)
+            sizes.add(256 if w == 0 else w)
+            self.assertEqual(w, h)
+        self.assertTrue({16, 32, 48, 256}.issubset(sizes))
+
+        png_bytes = png_path.read_bytes()
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        pw, ph = struct.unpack_from(">II", png_bytes, 16)
+        self.assertEqual((pw, ph), (256, 256))
 
 
 if __name__ == "__main__":

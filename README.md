@@ -1,6 +1,6 @@
-# Borealis Firmware Swapper (Windows GUI PoC)
+# Borealis Firmware Swapper
 
-**Vive Tracker 3.0** 및 **Valve Index Controller (좌/우)** 를 대상으로, **Docker · WSL2 · Git 설치 없이** Windows에서 최신 [Nyabsi/Borealis](https://github.com/Nyabsi/Borealis) + **Aurora FPGA** 펌웨어와 **순정 SteamVR 펌웨어** 사이를 안전하게 스왑하기 위한 비공식 GUI 도구(PoC)입니다.
+**Vive Tracker 3.0** 및 **Valve Index Controller (좌/우)** 를 대상으로, **Docker · WSL2 · Git 설치 없이** Windows에서 최신 [Nyabsi/Borealis](https://github.com/Nyabsi/Borealis) + **Aurora FPGA** 펌웨어와 **순정 SteamVR 펌웨어** 사이를 안전하게 스왑하기 위한 비공식 Windows GUI 도구입니다.
 
 > [!NOTE]
 > **비공식 커뮤니티 도구 (Unofficial Companion Tool)**
@@ -15,7 +15,8 @@
    - 최초 1회 ARM 공식 Windows 네이티브 LLVM 툴체인(`ATfE-23.1.0-Windows-x86_64.zip`, SHA-256 검증)을 자동 설치한 뒤, Borealis `Makefile`을 동적으로 파싱해 `clang.exe` 병렬 컴파일 + `llvm-objcopy` + Watchman `.fw` 패키징을 수행합니다.
    - 커밋 타임스탬프 기반 `SOURCE_DATE_EPOCH`를 적용해 재현 가능 빌드(Reproducible Build)를 생성합니다.
 
-2. **엄격한 단일 기기 안전 인터락**
+2. **엄격한 단일 기기 · 단일 인스턴스 안전 인터락**
+   - OS 커널 뮤텍스 기반 **단일 인스턴스 잠금**으로 여러 창 동시 실행을 차단해 프로세스 간 USB HID·플래싱·상태 파일 충돌을 원천 방지합니다 (중복 실행 시 기존 창 자동 포커스).
    - Valve(`0x28DE`), HTC(`0x0BB4`), Bigscreen(`0x35BD`) 등 **모든 SteamVR/Lighthouse USB HID 장치**를 실시간 감시합니다.
    - 다른 HMD·동글·트래커가 1대라도 함께 꽂혀 있거나 SteamVR(`vrmonitor.exe`, `vrserver.exe`)이 실행 중이면 플래싱 버튼을 강제 잠금합니다.
    - `R_VERSION (0x05)` HWID로 **Vive Tracker 3.0 (`0x840201xx`)** 과 **Valve Index Controller (`0x1108~0x110F`, 좌/우손)** 를 자동 식별해 잘못된 보드/FPGA 파일(`CB132` vs `BG121`) 플래싱을 원천 차단합니다.
@@ -65,5 +66,5 @@ pyinstaller --clean --noconfirm borealis_swapper.spec
 * **Valve SteamVR** — Watchman v3 플래싱 도구(`lighthouse_watchman_update`).
 
 ## 주의사항 & 라이선스
-* 본 도구는 하드웨어 펌웨어 플래싱을 수행하는 **PoC**입니다. 사용 전 안내되는 단일 기기 연결 및 캘리브레이션 백업 절차를 반드시 확인하세요. 모든 하드웨어 플래싱에 따른 책임은 사용자 본인에게 있습니다.
+* 본 도구는 하드웨어 펌웨어 플래싱을 수행합니다. 사용 전 안내되는 단일 기기 연결 및 캘리브레이션 백업 절차를 반드시 확인하세요. 모든 하드웨어 플래싱에 따른 책임은 사용자 본인에게 있습니다.
 * 라이선스: [MPL-2.0](LICENSE)

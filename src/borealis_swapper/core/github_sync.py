@@ -171,6 +171,7 @@ def read_local_commit_meta(repo_dir: Path) -> RemoteCommitInfo | None:
             ["git", "-C", str(repo_dir), "log", "-1", "--format=%H%n%ct%n%cI%n%s"],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
         )
         if cp.returncode == 0:
@@ -255,6 +256,7 @@ def sync_borealis_source(
                     [git_exe, "clone", "--depth", "1", "--branch", BOREALIS_BRANCH, BOREALIS_GIT_URL, str(repo_dir)],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     check=False,
                     creationflags=cflags,
                 )
@@ -267,6 +269,7 @@ def sync_borealis_source(
                     [git_exe, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", BOREALIS_BRANCH],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     check=False,
                     creationflags=cflags,
                 )
@@ -274,6 +277,7 @@ def sync_borealis_source(
                     [git_exe, "-C", str(repo_dir), "reset", "--hard", "FETCH_HEAD"],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     check=False,
                     creationflags=cflags,
                 )
@@ -347,12 +351,18 @@ def sync_aurora_fpga(
         raise SyncError("Borealis GitHub Releases에서 Aurora FPGA zip 자산을 찾지 못했습니다.")
 
     tag_name = str(chosen_release.get("tag_name") or "unknown")
-    asset_name = str(chosen_asset["name"])
+    safe_tag = "".join(c if c.isalnum() or c in "._-" else "_" for c in tag_name).strip(".")
+    if not safe_tag or safe_tag in (".", ".."):
+        raise SyncError(f"안전하지 않은 Aurora 릴리스 태그명입니다: {tag_name}")
+    asset_name = Path(str(chosen_asset["name"])).name
     download_url = str(chosen_asset["browser_download_url"])
     digest_field = str(chosen_asset.get("digest") or "")
     expected_sha = digest_field.split(":", 1)[1].lower() if digest_field.startswith("sha256:") else None
 
-    target_dir = aurora_root / tag_name
+    target_dir = (aurora_root / safe_tag).resolve()
+    aurora_resolved = aurora_root.resolve()
+    if aurora_resolved not in target_dir.parents:
+        raise SyncError(f"Aurora 저장 경로 이탈 차단: {tag_name}")
     zip_dest = target_dir / asset_name
     target_dir.mkdir(parents=True, exist_ok=True)
 

@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "BorealisSwapper"
-APP_DISPLAY_NAME = "Borealis Firmware Swapper (PoC)"
+APP_DISPLAY_NAME = "Borealis Firmware Swapper"
+SINGLE_INSTANCE_ID = "BorealisFirmwareSwapper_SingleInstance_v1"
+SINGLE_INSTANCE_IPC_NAME = "BorealisFirmwareSwapper_IPC_v1"
 
 # Upstream GitHub repositories & releases
 BOREALIS_OWNER = "Nyabsi"
@@ -101,6 +103,18 @@ class AppPaths:
             self.stock_cache_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
+
+
+def resource_path(relative: str) -> Path:
+    """Resolve bundled asset paths cleanly in both PyInstaller onefile EXE and dev checkouts."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / relative
+        if cand.exists():
+            return cand
+    # Editable/source checkout: <repo_root>/<relative>
+    repo_root = Path(__file__).resolve().parents[2]
+    return repo_root / relative
 
 
 def default_app_paths() -> AppPaths:

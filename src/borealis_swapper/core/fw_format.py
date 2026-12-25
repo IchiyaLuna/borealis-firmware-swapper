@@ -41,6 +41,7 @@ MIN_APP_RAW_SIZE = 264  # 66 Cortex-M4 vector table entries (startup.c)
 MAX_APP_RAW_SIZE = 0x32000  # 200 KB (linker.ld FLASH LENGTH)
 MAX_ICE40_STORED_SIZE = 0x14000  # 80 KB (flash_regions.c R_ICE40)
 MAX_DECOMPRESSED_BYTES = 512 * 1024  # Anti zip-bomb cap
+MAX_FW_FILE_SIZE = 1024 * 1024  # 1 MB hard cap against accidental huge file selection
 BRLS_TAG = b"BRLS"
 
 
@@ -337,6 +338,30 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
 
 
 def inspect_fw_file(path: Path) -> FirmwareInfo:
+    file_size = path.stat().st_size
+    if file_size > MAX_FW_FILE_SIZE:
+        return FirmwareInfo(
+            path=path,
+            file_size=file_size,
+            file_sha256="",
+            file_crc32=0,
+            footers=(),
+            target=0,
+            target_name="unknown",
+            payload_size=0,
+            payload_crc32=0,
+            raw_size=None,
+            raw_crc32=None,
+            raw_sha256=None,
+            aurora_design=0,
+            ice40_header=None,
+            is_valid=False,
+            validation_errors=(
+                f"파일 크기({file_size:,}B)가 Watchman 펌웨어 허용 한도({MAX_FW_FILE_SIZE:,}B)를 초과합니다.",
+            ),
+            vector_table_valid=False,
+            is_borealis_app=False,
+        )
     return inspect_fw_bytes(path.read_bytes(), path=path)
 
 

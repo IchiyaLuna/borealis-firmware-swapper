@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFont
+from PySide6.QtGui import QCloseEvent, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from borealis_swapper import __version__
-from borealis_swapper.config import APP_DISPLAY_NAME, AppPaths, default_app_paths
+from borealis_swapper.config import APP_DISPLAY_NAME, AppPaths, default_app_paths, resource_path
 from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
 from borealis_swapper.core.fw_format import TARGET_APPLICATION, TARGET_ICE40, inspect_fw_file
 from borealis_swapper.core.state_store import StateStore
@@ -72,12 +72,18 @@ class MainWindow(QMainWindow):
         self.last_scan: ScanOutcome | None = None
         self.stock_cache: dict[str, StockFirmwareSelection] = {}
         self.busy = False
+        self._in_modal_action = False
 
         self._scan_worker: DeviceScanWorker | None = None
         self._build_worker: SyncAndBuildWorker | None = None
         self._swap_worker: SwapWorker | None = None
 
         self.setWindowTitle(f"{APP_DISPLAY_NAME} v{__version__}")
+        icon_file = resource_path("assets/borealis_swapper.ico")
+        if not icon_file.is_file():
+            icon_file = resource_path("assets/borealis_swapper.png")
+        if icon_file.is_file():
+            self.setWindowIcon(QIcon(str(icon_file)))
         self.setMinimumSize(940, 660)
         self.resize(1160, 840)
         self._build_ui()
@@ -106,7 +112,7 @@ class MainWindow(QMainWindow):
         title = QLabel(APP_DISPLAY_NAME)
         title.setObjectName("AppTitle")
         subtitle = QLabel(
-            "Vive Tracker 3.0 · Valve Index Controller 전용 PoC  |  Zero-Docker 네이티브 빌드 & 안전 스왑"
+            "Vive Tracker 3.0 · Valve Index Controller 지원  |  Zero-Docker 네이티브 빌드 & 안전 스왑"
         )
         subtitle.setObjectName("AppSubtitle")
         title_box.addWidget(title)
@@ -227,10 +233,10 @@ class MainWindow(QMainWindow):
         self.edit_steamvr = QLineEdit()
         self.edit_steamvr.setReadOnly(True)
         self.edit_steamvr.setPlaceholderText("SteamVR 설치 폴더를 자동 탐색합니다...")
-        btn_pick_svr = QPushButton("SteamVR 지정")
-        btn_pick_svr.clicked.connect(self._pick_steamvr_dir)
+        self.btn_pick_svr = QPushButton("SteamVR 지정")
+        self.btn_pick_svr.clicked.connect(self._pick_steamvr_dir)
         svr_row.addWidget(self.edit_steamvr, 1)
-        svr_row.addWidget(btn_pick_svr)
+        svr_row.addWidget(self.btn_pick_svr)
         stock_lay.addLayout(svr_row)
 
         board_row = QHBoxLayout()
@@ -252,12 +258,12 @@ class MainWindow(QMainWindow):
         stock_lay.addWidget(self.lbl_stock_ice)
 
         pick_stock_row = QHBoxLayout()
-        btn_pick_app = QPushButton("순정 App .fw 선택")
-        btn_pick_app.clicked.connect(lambda: self._pick_stock_fw(TARGET_APPLICATION))
-        btn_pick_ice = QPushButton("순정 iCE40 .fw 선택")
-        btn_pick_ice.clicked.connect(lambda: self._pick_stock_fw(TARGET_ICE40))
-        pick_stock_row.addWidget(btn_pick_app)
-        pick_stock_row.addWidget(btn_pick_ice)
+        self.btn_pick_app = QPushButton("순정 App .fw 선택")
+        self.btn_pick_app.clicked.connect(lambda: self._pick_stock_fw(TARGET_APPLICATION))
+        self.btn_pick_ice = QPushButton("순정 iCE40 .fw 선택")
+        self.btn_pick_ice.clicked.connect(lambda: self._pick_stock_fw(TARGET_ICE40))
+        pick_stock_row.addWidget(self.btn_pick_app)
+        pick_stock_row.addWidget(self.btn_pick_ice)
         stock_lay.addLayout(pick_stock_row)
         right.addWidget(grp_stock)
 
@@ -339,6 +345,22 @@ class MainWindow(QMainWindow):
             self._poll_timer.start()
         self.btn_refresh.setEnabled(not busy)
         self.btn_sync_build.setEnabled(not busy)
+        self.btn_pick_svr.setEnabled(not busy)
+        self.btn_pick_app.setEnabled(not busy)
+        self.btn_pick_ice.setEnabled(not busy)
+        if busy:
+            self.combo_board.setEnabled(False)
+        else:
+            snap = self.last_scan.snapshot if self.last_scan else None
+            rep = self.last_scan.interlock if self.last_scan else None
+            lock_board = bool(
+                rep
+                and rep.safe_for_flash
+                and rep.safe_mode == "ready_app"
+                and snap is not None
+                and snap.identity.is_poc_supported
+            )
+            self.combo_board.setEnabled(not lock_board)
         self._update_action_buttons()
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -351,17 +373,18 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
-        if self.busy:
-            reply = QMessageBox.question(
+        if self._build_worker is not None and self._build_worker.isRunning():
+            QMessageBox.warning(
                 self,
-                "작업 진행 중",
-                "동기화/빌드 작업이 진행 중입니다. 정말 종료할까요?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                "동기화 / 빌드 진행 중 — 종료 대기 필요",
+                "GitHub 동기화 또는 네이티브 컴파일/툴체인 설치가 진행 중입니다.\n"
+                "중간 강제 종료 시 툴체인·빌드 파일이 손상될 수 있으므로 완료 후 종료해 주세요.",
             )
-            if reply != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+            event.ignore()
+            return
+        self._poll_timer.stop()
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(5000)
         event.accept()
 
     def _open_data_folder(self) -> None:
@@ -428,6 +451,8 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
 
     def _pick_steamvr_dir(self) -> None:
+        if self.busy or self._in_modal_action:
+            return
         chosen = QFileDialog.getExistingDirectory(self, "SteamVR 설치 폴더 선택")
         if not chosen:
             return
@@ -436,6 +461,8 @@ class MainWindow(QMainWindow):
         self.append_log(f"SteamVR 폴더 설정: {chosen}")
 
     def _pick_stock_fw(self, target: int) -> None:
+        if self.busy or self._in_modal_action:
+            return
         bt = self._selected_board_type()
         profile = ALL_PROFILES[bt]
         label = "Application" if target == TARGET_APPLICATION else "iCE40 FPGA"
@@ -502,7 +529,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Local Builds
     def _refresh_local_build_cards(self) -> None:
-        src = self.store.data.get("borealis_source", {})
+        src = self.store.get_source_info()
         if src.get("short_sha"):
             self.lbl_source.setText(
                 f"Borealis 소스: {src['short_sha']} ({src.get('method', '')}) — {src.get('message', '')}"
@@ -510,7 +537,7 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_source.setText("Borealis 소스: 미동기화 (아래 버튼을 눌러 Pull & 빌드)")
 
-        aur = self.store.data.get("aurora_release", {})
+        aur = self.store.get_aurora_info()
         if aur.get("tag_name"):
             self.lbl_aurora.setText(
                 f"Aurora FPGA: {aur['tag_name']} (SHA256={str(aur.get('asset_sha256', ''))[:12]}...)"
@@ -595,8 +622,8 @@ class MainWindow(QMainWindow):
                 self.combo_board.setEnabled(True)
                 self._set_banner(
                     "BannerBlocked",
-                    f"PoC 미지원 기기 감지: {snap.identity.label}",
-                    "현재 PoC는 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 허용합니다.",
+                    f"미지원 기기 감지: {snap.identity.label}",
+                    "현재 버전은 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 허용합니다.",
                 )
         elif rep.safe_for_flash and rep.safe_mode == "ready_bootloader":
             self.combo_board.setEnabled(True)
@@ -614,6 +641,19 @@ class MainWindow(QMainWindow):
                 "\n".join(rep.block_reasons) or "단일 지원 기기 연결을 확인하세요.",
             )
 
+        fallback_msg = outcome.inspect_error or (
+            "Bootloader 모드 (상세 콘솔 미지원)" if rep.safe_mode == "ready_bootloader" else "-"
+        )
+        self._render_inspection_panel(snap, verdict, fallback_msg=fallback_msg)
+        self._update_action_buttons()
+
+    def _render_inspection_panel(
+        self,
+        snap: object | None,
+        verdict: object | None,
+        *,
+        fallback_msg: str = "-",
+    ) -> None:
         if snap is not None and verdict is not None:
             self.lbl_device.setText(f"{snap.identity.label}  ({snap.identity.sensor_name})")
             self.lbl_serial.setText(f"{snap.serial}  /  HWID 0x{snap.identity.hwid:08X}")
@@ -640,15 +680,12 @@ class MainWindow(QMainWindow):
                 tel_parts.append(f"배터리: {snap.battery.percent}%{mv}{ma}")
             self.lbl_telemetry.setText("  |  ".join(tel_parts) if tel_parts else "-")
         else:
-            msg = outcome.inspect_error or ("Bootloader 모드 (상세 콘솔 미지원)" if rep.safe_mode == "ready_bootloader" else "-")
             self.lbl_device.setText("-")
             self.lbl_serial.setText("-")
-            self.lbl_verdict.setText(msg)
+            self.lbl_verdict.setText(fallback_msg)
             self.lbl_app_info.setText("-")
             self.lbl_ice_info.setText("-")
             self.lbl_telemetry.setText("-")
-
-        self._update_action_buttons()
 
     def _set_banner(self, obj_name: str, title: str, detail: str) -> None:
         self.banner_frame.setObjectName(obj_name)
@@ -684,7 +721,7 @@ class MainWindow(QMainWindow):
 
         # Borealis + Aurora readiness
         latest_b = self.store.latest_build(bt)
-        aur_files = self.store.data.get("aurora_release", {}).get("files", {})
+        aur_files = self.store.get_aurora_info().get("files", {})
         aur_entry = aur_files.get(bt, {})
         borealis_ready = bool(
             latest_b
@@ -720,10 +757,14 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Actions
     def _manual_backup_calibration(self) -> None:
+        if self.busy or self._in_modal_action:
+            return
         if not self.last_scan or not self.last_scan.interlock.target_device or not self.last_scan.snapshot:
             return
         dev = self.last_scan.interlock.target_device
         snap = self.last_scan.snapshot
+        self._in_modal_action = True
+        self._set_busy(True)
         self._wait_for_active_scan()
         try:
             with WatchmanClient.open(snap.usb_path or dev.primary_path, snap.serial) as cli:
@@ -741,10 +782,12 @@ class MainWindow(QMainWindow):
         except (WatchmanHidError, OSError) as exc:
             QMessageBox.critical(self, "백업 실패", str(exc))
         finally:
-            if not self.busy:
-                self._poll_timer.start()
+            self._in_modal_action = False
+            self._set_busy(False)
 
     def _start_sync_and_build(self) -> None:
+        if self.busy or self._in_modal_action:
+            return
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
         self.lbl_progress.setText("GitHub 동기화 및 빌드 시작...")
@@ -787,6 +830,8 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "동기화 / 빌드 오류", err)
 
     def _start_swap(self, target_mode: str) -> None:
+        if self.busy or self._in_modal_action:
+            return
         if not self.last_scan or not self.steamvr:
             return
         rep = self.last_scan.interlock
@@ -801,7 +846,7 @@ class MainWindow(QMainWindow):
 
         if target_mode == "borealis":
             b = self.store.latest_build(bt)
-            aur = self.store.data.get("aurora_release", {})
+            aur = self.store.get_aurora_info()
             aur_file = aur.get("files", {}).get(bt, {})
             if not b or not aur_file:
                 QMessageBox.warning(self, "준비 미완료", "먼저 GitHub Pull & 네이티브 빌드를 완료하세요.")
@@ -828,20 +873,24 @@ class MainWindow(QMainWindow):
             if is_bl
             else ""
         )
-        # Pause background polling while the confirmation dialog is open so no new
-        # DeviceScanWorker grabs the HID pipe right before flashing starts.
+        # Pause background polling & block re-entrancy while the confirmation dialog is open
+        self._in_modal_action = True
         self._poll_timer.stop()
-        reply = QMessageBox.question(
-            self,
-            "펌웨어 스왑 확인",
-            f"대상 기종: {profile.display_name}\n"
-            f"적용 대상: {mode_kor}\n"
-            f"  • iCE40: {ice_fw.name}\n"
-            f"  • App:   {app_fw.name}\n\n"
-            "진행 중 USB 케이블을 절대 뽑지 마세요. 시작할까요?" + extra_warn,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
+        try:
+            reply = QMessageBox.question(
+                self,
+                "펌웨어 스왑 확인",
+                f"대상 기종: {profile.display_name}\n"
+                f"적용 대상: {mode_kor}\n"
+                f"  • iCE40: {ice_fw.name}\n"
+                f"  • App:   {app_fw.name}\n\n"
+                "진행 중 USB 케이블을 절대 뽑지 마세요. 시작할까요?" + extra_warn,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+        finally:
+            self._in_modal_action = False
+
         if reply != QMessageBox.StandardButton.Yes:
             if not self.busy:
                 self._poll_timer.start()
@@ -872,11 +921,20 @@ class MainWindow(QMainWindow):
         self._swap_worker.start()
 
     def _on_swap_succeeded(self, res: SwapResult) -> None:
-        self._set_busy(False)
+        # Immediately render the verified post-flash snapshot in Section 2 BEFORE showing
+        # the completion popup so the user never sees stale pre-flash firmware info.
+        self._render_inspection_panel(res.post_snapshot, res.verdict)
+        if res.post_snapshot.identity.is_poc_supported and res.post_snapshot.identity.profile:
+            self._set_banner(
+                "BannerSafe",
+                f"안전 인터락 통과 — 단일 지원 기기 연결됨: {res.post_snapshot.identity.label}",
+                "펌웨어 스왑 및 사후 CRC-32 검증이 완료되었습니다.",
+            )
         self.progress_bar.setRange(0, 6)
         self.progress_bar.setValue(6)
         self.lbl_progress.setText("펌웨어 스왑 및 CRC-32 사후 검증 완료!")
-        self.trigger_scan()
+        QApplication.processEvents()
+
         warn_txt = ("\n\n참고:\n• " + "\n• ".join(res.warnings)) if res.warnings else ""
         QMessageBox.information(
             self,
@@ -884,23 +942,21 @@ class MainWindow(QMainWindow):
             f"펌웨어 스왑과 해시(CRC-32) 검증이 완료되었습니다!\n\n"
             f"기기 S/N: {res.serial}\n최종 상태: {res.verdict.summary}" + warn_txt,
         )
+        self._set_busy(False)
+        # Refresh USB topology + live telemetry cleanly in the background
+        self.trigger_scan(force_inspect=True)
 
     def _on_swap_failed(self, err: str) -> None:
-        self._set_busy(False)
+        self._render_inspection_panel(None, None, fallback_msg="스왑 중단 — 기기 상태 재확인 중...")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.lbl_progress.setText("스왑 중단 / 오류 발생")
-        self.trigger_scan()
+        QApplication.processEvents()
         QMessageBox.critical(
             self,
             "펌웨어 스왑 오류",
             f"스왑 중 오류가 발생했습니다:\n\n{err}\n\n"
             "기기가 Bootloader 모드(빨간 LED 고속 점멸)에 남아 있다면 다시 스왑/롤백을 재시도할 수 있습니다.",
         )
-
-
-def run_gui() -> int:
-    app = QApplication(sys.argv)
-    win = MainWindow()
-    win.show()
-    return app.exec()
+        self._set_busy(False)
+        self.trigger_scan(force_inspect=True)

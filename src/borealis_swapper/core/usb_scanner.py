@@ -371,6 +371,7 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
                 ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -386,6 +387,7 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
                 ["ps", "-eo", "comm"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
