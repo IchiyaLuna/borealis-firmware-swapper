@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import struct
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from borealis_swapper.core.device_db import classify_hwid
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.watchman_hid import (
     DeviceSnapshot,
+    WatchmanClient,
     parse_aurora_design_from_log,
     parse_battery_console,
     parse_beam_schedule,
@@ -127,6 +131,62 @@ class TestWatchmanParsersAndVerdict(unittest.TestCase):
             self.assertTrue(verdict.power_saving_active)
             self.assertIn("e512bd0", verdict.app_label)
             self.assertIn("0x12345678", verdict.app_hash_match)
+
+    def test_watchman_client_open_serializes_concurrent_hid_access(self) -> None:
+        active = 0
+        max_concurrent = 0
+        guard = threading.Lock()
+
+        class _FakeTransport:
+            def get_feature(self, report_id: int) -> bytes:
+                return bytes([report_id]) + bytes(63)
+
+            def set_feature(self, data: bytes) -> None:
+                pass
+
+            def close(self) -> None:
+                nonlocal active
+                with guard:
+                    active -= 1
+
+        def fake_open(_path: str) -> _FakeTransport:
+            nonlocal active, max_concurrent
+            with guard:
+                active += 1
+                max_concurrent = max(max_concurrent, active)
+            return _FakeTransport()
+
+        errors: list[Exception] = []
+
+        def worker() -> None:
+            try:
+                with WatchmanClient.open("mock-path", "LHR-1") as cli:
+                    time.sleep(0.04)
+                    cli.close()  # Idempotent double-close must not fail
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch("borealis_swapper.core.watchman_hid.open_hid_transport", side_effect=fake_open):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(active, 0)
+
+        # Ensure failed open_hid_transport releases the lock cleanly
+        with mock.patch(
+            "borealis_swapper.core.watchman_hid.open_hid_transport",
+            side_effect=OSError("open failed"),
+        ):
+            with self.assertRaises(OSError):
+                WatchmanClient.open("mock-path", "LHR-1")
+        with mock.patch("borealis_swapper.core.watchman_hid.open_hid_transport", side_effect=fake_open):
+            with WatchmanClient.open("mock-path", "LHR-1"):
+                pass
 
 
 if __name__ == "__main__":

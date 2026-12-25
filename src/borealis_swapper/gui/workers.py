@@ -39,9 +39,19 @@ class ScanOutcome:
 class DeviceScanWorker(QThread):
     finished_scan = Signal(object)  # ScanOutcome
 
-    def __init__(self, store: StateStore) -> None:
+    def __init__(
+        self,
+        store: StateStore,
+        *,
+        force_inspect: bool = True,
+        cached_device_key: str | None = None,
+        cached_snapshot: DeviceSnapshot | None = None,
+    ) -> None:
         super().__init__()
         self.store = store
+        self.force_inspect = force_inspect
+        self.cached_device_key = cached_device_key
+        self.cached_snapshot = cached_snapshot
 
     def run(self) -> None:
         try:
@@ -68,25 +78,36 @@ class DeviceScanWorker(QThread):
             and interlock.target_device.kind == "watchman_v3_app"
             and not interlock.steamvr_running
         ):
-            try:
-                with WatchmanClient.open(
-                    interlock.target_device.primary_path,
-                    interlock.target_device.serial,
-                ) as cli:
-                    snapshot = cli.inspect_device()
-                if (
-                    snapshot.identity.is_poc_supported
-                    and snapshot.identity.profile is not None
-                    and is_unique_serial(snapshot.serial)
-                ):
-                    self.store.record_device_identity(
-                        snapshot.serial,
-                        snapshot.identity.profile.board_type,
-                        snapshot.identity.hwid,
-                    )
+            can_reuse_cache = (
+                not self.force_inspect
+                and self.cached_snapshot is not None
+                and self.cached_device_key == interlock.target_device.device_key
+                and self.cached_snapshot.usb_path == interlock.target_device.primary_path
+            )
+            if can_reuse_cache:
+                assert self.cached_snapshot is not None
+                snapshot = self.cached_snapshot
                 verdict = self.store.resolve_installed_status(snapshot)
-            except (WatchmanHidError, OSError) as exc:
-                inspect_err = str(exc)
+            else:
+                try:
+                    with WatchmanClient.open(
+                        interlock.target_device.primary_path,
+                        interlock.target_device.serial,
+                    ) as cli:
+                        snapshot = cli.inspect_device()
+                    if (
+                        snapshot.identity.is_poc_supported
+                        and snapshot.identity.profile is not None
+                        and is_unique_serial(snapshot.serial)
+                    ):
+                        self.store.record_device_identity(
+                            snapshot.serial,
+                            snapshot.identity.profile.board_type,
+                            snapshot.identity.hwid,
+                        )
+                    verdict = self.store.resolve_installed_status(snapshot)
+                except (WatchmanHidError, OSError) as exc:
+                    inspect_err = str(exc)
 
         self.finished_scan.emit(ScanOutcome(interlock, snapshot, verdict, inspect_err))
 

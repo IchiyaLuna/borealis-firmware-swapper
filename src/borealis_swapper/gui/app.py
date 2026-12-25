@@ -120,6 +120,35 @@ QProgressBar::chunk {
     background-color: #3b82f6;
     border-radius: 5px;
 }
+#BodyScroll, #BodyContainer {
+    background-color: transparent;
+    border: none;
+}
+QSplitter::handle:vertical {
+    background-color: #232b3a;
+    height: 5px;
+    border-radius: 2px;
+    margin: 2px 0;
+}
+QSplitter::handle:vertical:hover {
+    background-color: #3b4a66;
+}
+QScrollBar:vertical {
+    background: #12151c;
+    width: 8px;
+    margin: 0;
+}
+QScrollBar::handle:vertical {
+    background: #2e384d;
+    min-height: 24px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #425170;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
 """
 
 

@@ -87,6 +87,58 @@ class TestUsbInterlock(unittest.TestCase):
         ]
         rep = evaluate_interlock(entries, process_detector=lambda: ())
         self.assertFalse(rep.safe_for_flash)
+        self.assertTrue(any("Watchman 무선 동글" in r and "블루투스" in r for r in rep.block_reasons))
+
+    def test_two_2102_receivers_give_clear_radio_guidance_without_serial_bloat(self) -> None:
+        entries = [
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=0x2102,
+                serial="08E7571CC2-RYB",
+                product_string="Valve VR Radio",
+                manufacturer_string="Valve",
+                interface_number=0,
+                path="\\\\?\\hid#vid_28de&pid_2102#7&aaa",
+            ),
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=0x2102,
+                serial="C07399C788-RYB",
+                product_string="Valve VR Radio",
+                manufacturer_string="Valve",
+                interface_number=0,
+                path="\\\\?\\hid#vid_28de&pid_2102#7&bbb",
+            ),
+        ]
+        rep = evaluate_interlock(entries, process_detector=lambda: ())
+        self.assertFalse(rep.safe_for_flash)
+        self.assertEqual(len(rep.devices), 2)
+        self.assertIn("Watchman 무선 리시버", rep.devices[0].display_label)
+        self.assertNotIn("Lighthouse Receiver", rep.devices[0].display_label)
+        joined = "\n".join(rep.block_reasons)
+        self.assertIn("Watchman 무선 동글 또는 HMD USB 케이블", joined)
+        self.assertIn("PC 블루투스", joined)
+        # Banner guidance must stay compact and avoid repeating every raw serial inline
+        self.assertNotIn("08E7571CC2-RYB", joined)
+        self.assertNotIn("C07399C788-RYB", joined)
+
+    def test_single_2102_receiver_explains_radio_not_tracker(self) -> None:
+        entries = [
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=0x2102,
+                serial="08E7571CC2-RYB",
+                product_string="Valve VR Radio",
+                manufacturer_string="Valve",
+                interface_number=0,
+                path="\\\\?\\hid#vid_28de&pid_2102#7&aaa",
+            )
+        ]
+        rep = evaluate_interlock(entries, process_detector=lambda: ())
+        self.assertFalse(rep.safe_for_flash)
+        joined = "\n".join(rep.block_reasons)
+        self.assertIn("Watchman 무선 리시버", joined)
+        self.assertIn("PC 블루투스", joined)
 
     def test_blocks_when_steamvr_running(self) -> None:
         rep = evaluate_interlock(

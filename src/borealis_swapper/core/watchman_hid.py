@@ -14,12 +14,15 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 import zlib
 from dataclasses import dataclass
 from typing import Protocol
 
 from borealis_swapper.core.device_db import HardwareIdentity, classify_hwid
+
+_HID_IO_LOCK = threading.Lock()
 
 R_VERSION = 0x05
 R_CONF_START = 0x10
@@ -306,17 +309,42 @@ def parse_battery_console(text: str) -> BatteryStatus | None:
 class WatchmanClient:
     """High-level Watchman v3 HID client for inspection, backup, and reboot."""
 
-    def __init__(self, transport: HidTransport, serial: str = "?", usb_path: str = "") -> None:
+    def __init__(
+        self,
+        transport: HidTransport,
+        serial: str = "?",
+        usb_path: str = "",
+        *,
+        _owns_io_lock: bool = False,
+    ) -> None:
         self.transport = transport
         self.serial = serial
         self.usb_path = usb_path
+        self._owns_io_lock = _owns_io_lock
+        self._closed = False
 
     @classmethod
     def open(cls, path: str, serial: str = "?") -> WatchmanClient:
-        return cls(open_hid_transport(path), serial=serial, usb_path=path)
+        _HID_IO_LOCK.acquire()
+        try:
+            transport = open_hid_transport(path)
+        except Exception:
+            _HID_IO_LOCK.release()
+            raise
+        return cls(transport, serial=serial, usb_path=path, _owns_io_lock=True)
 
     def close(self) -> None:
-        self.transport.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.transport.close()
+        finally:
+            if self._owns_io_lock:
+                # Brief settle before releasing lock so Windows HID stack completes handle teardown.
+                time.sleep(0.02)
+                self._owns_io_lock = False
+                _HID_IO_LOCK.release()
 
     def __enter__(self) -> WatchmanClient:
         return self
@@ -324,7 +352,7 @@ class WatchmanClient:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def get_report(self, report_id: int, tries: int = 60, delay_s: float = 0.025) -> bytes:
+    def get_report(self, report_id: int, tries: int = 80, delay_s: float = 0.025) -> bytes:
         last_err: Exception | None = None
         for _ in range(tries):
             try:
@@ -334,7 +362,7 @@ class WatchmanClient:
                 time.sleep(delay_s)
         raise WatchmanHidError(f"HID GET 0x{report_id:02X} 응답 없음: {last_err}")
 
-    def set_report(self, data: bytes, tries: int = 60, delay_s: float = 0.025) -> None:
+    def set_report(self, data: bytes, tries: int = 80, delay_s: float = 0.025) -> None:
         last_err: Exception | None = None
         for _ in range(tries):
             try:

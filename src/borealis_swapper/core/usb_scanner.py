@@ -44,13 +44,15 @@ STEAMVR_PRODUCT_KEYWORDS: tuple[str, ...] = (
 
 WATCHMAN_V3_APP_PID = 0x2300
 WATCHMAN_V3_BOOTLOADER_PID = 0x2301
+WATCHMAN_RADIO_PIDS: frozenset[int] = frozenset({0x2101, 0x2102})
+VALVE_HMD_PIDS: frozenset[int] = frozenset({0x2000, 0x261A})
 
 # Known Valve PIDs for friendly display
 VALVE_PID_NAMES: dict[int, str] = {
     0x2300: "Watchman v3 장치 (Tracker / Index Controller)",
     0x2301: "Watchman v3 Bootloader (복구/플래싱 모드)",
-    0x2101: "Watchman 무선 동글 / Steam Receiver",
-    0x2102: "SteamVR HMD / Lighthouse Receiver",
+    0x2101: "Watchman 무선 동글 (2.4GHz 리시버)",
+    0x2102: "Watchman 무선 리시버 (트래커 동글 / HMD 내장)",
     0x2012: "Watchman v2 (Vive 1.0 컨트롤러/트래커)",
     0x2000: "Vive / Watchman HMD Board",
     0x261A: "Valve Index HMD",
@@ -384,6 +386,47 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
     return tuple(found)
 
 
+def _is_watchman_radio(dev: UsbSteamVrDevice) -> bool:
+    return dev.vid == VALVE_VID and dev.pid in WATCHMAN_RADIO_PIDS
+
+
+def _is_hmd_device(dev: UsbSteamVrDevice) -> bool:
+    if dev.vid in (HTC_VID, BIGSCREEN_VID, PIMAX_VID, VARJO_VID):
+        return True
+    return dev.vid == VALVE_VID and dev.pid in VALVE_HMD_PIDS
+
+
+def _build_multi_device_reason(devices: tuple[UsbSteamVrDevice, ...]) -> str:
+    """Build concise, device-specific disconnect guidance without dumping every serial inline."""
+    has_radio = any(_is_watchman_radio(d) for d in devices)
+    has_hmd = any(_is_hmd_device(d) for d in devices)
+    v3_count = sum(1 for d in devices if d.kind in ("watchman_v3_app", "watchman_v3_bootloader"))
+    has_other = any(
+        d.kind == "other_steamvr" and not _is_watchman_radio(d) and not _is_hmd_device(d)
+        for d in devices
+    )
+
+    targets: list[str] = []
+    if has_radio:
+        targets.append("Watchman 무선 동글 또는 HMD USB 케이블(전원이 꺼져 있어도 내장 리시버 인식됨)")
+    if has_hmd:
+        targets.append("VR 헤드셋(HMD) USB 케이블")
+    if v3_count > 1:
+        targets.append("작업 대상 외 추가 트래커/컨트롤러")
+    if has_other or not targets:
+        targets.append("기타 SteamVR/Lighthouse USB 장치")
+
+    note = (
+        "PC 블루투스·베이스 스테이션은 유지해도 됩니다 · 목록은 1번 확인"
+        if has_radio
+        else "상세 목록은 아래 1번 확인"
+    )
+    return (
+        f"SteamVR USB 기기가 {len(devices)}대 동시에 연결되어 있습니다. "
+        f"작업할 기기 1대만 남기고 분리해 주세요: {' / '.join(targets)} ({note})"
+    )
+
+
 def evaluate_interlock(
     entries: Iterable[RawHidEntry] | None = None,
     process_detector: Callable[[], tuple[str, ...]] = detect_running_steamvr_processes,
@@ -422,12 +465,7 @@ def evaluate_interlock(
         )
 
     if len(devices) > 1:
-        others = ", ".join(d.display_label for d in devices)
-        reasons.append(
-            f"SteamVR USB 기기가 {len(devices)}대 동시에 연결되어 있습니다! "
-            f"오플래싱 방지를 위해 대상 기기 1대만 남기고 HMD·동글·다른 트래커를 모두 분리해 주세요. "
-            f"(감지됨: {others})"
-        )
+        reasons.append(_build_multi_device_reason(devices))
         return InterlockReport(
             devices=devices,
             steamvr_running=steamvr_running,
@@ -440,9 +478,22 @@ def evaluate_interlock(
 
     only = devices[0]
     if only.kind == "other_steamvr":
-        reasons.append(
-            f"연결된 기기({only.display_label})는 Watchman v3 트래커/컨트롤러가 아닙니다."
-        )
+        if _is_watchman_radio(only):
+            reasons.append(
+                f"감지된 기기({only.display_label})는 Watchman 무선 리시버입니다. "
+                "동글 또는 HMD USB 케이블을 분리하고 작업할 기기 1대만 USB 데이터 케이블로 직결해 주세요. "
+                "(PC 블루투스·베이스 스테이션은 유지해도 됩니다.)"
+            )
+        elif _is_hmd_device(only):
+            reasons.append(
+                f"감지된 기기({only.display_label})는 VR 헤드셋(HMD)입니다. "
+                "HMD USB 케이블을 분리하고 작업할 기기 1대만 USB 데이터 케이블로 직결해 주세요."
+            )
+        else:
+            reasons.append(
+                f"연결된 기기({only.display_label})는 Watchman v3 트래커/컨트롤러가 아닙니다. "
+                "분리 후 작업할 기기 1대만 USB 데이터 케이블로 직결해 주세요."
+            )
         return InterlockReport(
             devices=devices,
             steamvr_running=steamvr_running,

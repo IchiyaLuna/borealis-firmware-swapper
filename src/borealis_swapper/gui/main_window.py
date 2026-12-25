@@ -28,6 +28,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -75,17 +78,19 @@ class MainWindow(QMainWindow):
         self._swap_worker: SwapWorker | None = None
 
         self.setWindowTitle(f"{APP_DISPLAY_NAME} v{__version__}")
-        self.resize(1120, 780)
+        self.setMinimumSize(940, 660)
+        self.resize(1160, 840)
         self._build_ui()
         self._refresh_steamvr_and_stock()
         self._refresh_local_build_cards()
 
-        # Auto-poll USB devices every 3 seconds when idle
+        # Auto-poll USB topology/processes every 3 seconds when idle (reusing cached HID
+        # inspection when the same device stays attached to avoid saturating the HID pipe).
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)
-        self._poll_timer.timeout.connect(self.trigger_scan)
+        self._poll_timer.timeout.connect(lambda: self.trigger_scan(force_inspect=False))
         self._poll_timer.start()
-        self.trigger_scan()
+        self.trigger_scan(force_inspect=True)
 
     # ------------------------------------------------------------------ UI setup
     def _build_ui(self) -> None:
@@ -109,7 +114,7 @@ class MainWindow(QMainWindow):
         header.addLayout(title_box, 1)
 
         self.btn_refresh = QPushButton("기기 새로고침")
-        self.btn_refresh.clicked.connect(self.trigger_scan)
+        self.btn_refresh.clicked.connect(lambda: self.trigger_scan(force_inspect=True))
         self.btn_open_data = QPushButton("데이터 폴더 열기")
         self.btn_open_data.clicked.connect(self._open_data_folder)
         header.addWidget(self.btn_refresh)
@@ -119,20 +124,27 @@ class MainWindow(QMainWindow):
         # Safety Interlock Banner
         self.banner_frame = QFrame()
         self.banner_frame.setObjectName("BannerBlocked")
+        self.banner_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         banner_lay = QVBoxLayout(self.banner_frame)
-        banner_lay.setContentsMargins(14, 10, 14, 10)
+        banner_lay.setContentsMargins(14, 8, 14, 8)
+        banner_lay.setSpacing(4)
         self.banner_title = QLabel("USB 기기 스캔 대기 중...")
         self.banner_title.setObjectName("BannerTitle")
         self.banner_detail = QLabel(
             "SteamVR을 종료한 뒤 작업할 기기 1대만 USB 데이터 케이블로 연결하세요."
         )
         self.banner_detail.setWordWrap(True)
+        self.banner_detail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         banner_lay.addWidget(self.banner_title)
         banner_lay.addWidget(self.banner_detail)
         root.addWidget(self.banner_frame)
 
-        # Two-column body
-        body = QHBoxLayout()
+        # Two-column body inside a frameless scroll area so tall banners or DPI scaling
+        # never squish section 4 (SteamVR & Stock Firmware) or any other card.
+        body_container = QWidget()
+        body_container.setObjectName("BodyContainer")
+        body = QHBoxLayout(body_container)
+        body.setContentsMargins(0, 0, 4, 0)
         body.setSpacing(14)
 
         # === LEFT COLUMN: Devices + Live Firmware/Hash Inspection ===
@@ -140,13 +152,16 @@ class MainWindow(QMainWindow):
         left.setSpacing(12)
 
         grp_usb = QGroupBox("1. 연결된 SteamVR USB 기기 (단일 기기 연결 확인)")
+        grp_usb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         usb_lay = QVBoxLayout(grp_usb)
         self.usb_list = QListWidget()
+        self.usb_list.setMinimumHeight(96)
         self.usb_list.setMaximumHeight(130)
         usb_lay.addWidget(self.usb_list)
         left.addWidget(grp_usb)
 
         grp_status = QGroupBox("2. 설치된 펌웨어 상태 & 해시(CRC-32) 검증")
+        grp_status.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
         status_lay = QVBoxLayout(grp_status)
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -186,9 +201,12 @@ class MainWindow(QMainWindow):
         right.setSpacing(12)
 
         grp_build = QGroupBox("3. Borealis + Aurora 최신 소스 동기화 & 네이티브 빌드")
+        grp_build.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         build_lay = QVBoxLayout(grp_build)
         self.lbl_source = QLabel("로컬 Borealis 소스: 미동기화")
+        self.lbl_source.setWordWrap(True)
         self.lbl_aurora = QLabel("Aurora FPGA 릴리스: 미다운로드")
+        self.lbl_aurora.setWordWrap(True)
         self.lbl_builds = QLabel("로컬 빌드 산출물: 없음")
         self.lbl_builds.setWordWrap(True)
         build_lay.addWidget(self.lbl_source)
@@ -202,6 +220,7 @@ class MainWindow(QMainWindow):
         right.addWidget(grp_build)
 
         grp_stock = QGroupBox("4. SteamVR 경로 & 순정 펌웨어 (롤백용)")
+        grp_stock.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         stock_lay = QVBoxLayout(grp_stock)
 
         svr_row = QHBoxLayout()
@@ -225,8 +244,10 @@ class MainWindow(QMainWindow):
 
         self.lbl_stock_app = QLabel("순정 App (.fw): 미확인")
         self.lbl_stock_app.setWordWrap(True)
+        self.lbl_stock_app.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.lbl_stock_ice = QLabel("순정 iCE40 (.fw): 미확인")
         self.lbl_stock_ice.setWordWrap(True)
+        self.lbl_stock_ice.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         stock_lay.addWidget(self.lbl_stock_app)
         stock_lay.addWidget(self.lbl_stock_ice)
 
@@ -241,6 +262,7 @@ class MainWindow(QMainWindow):
         right.addWidget(grp_stock)
 
         grp_swap = QGroupBox("5. 원클릭 펌웨어 스왑 (ice40 + application 동시 교체)")
+        grp_swap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         swap_lay = QVBoxLayout(grp_swap)
         swap_btns = QHBoxLayout()
         self.btn_swap_borealis = QPushButton("Borealis + Aurora 적용 (절전 최적화)")
@@ -259,11 +281,23 @@ class MainWindow(QMainWindow):
         swap_btns.addWidget(self.btn_swap_stock)
         swap_lay.addLayout(swap_btns)
         right.addWidget(grp_swap)
+        right.addStretch(1)
 
         body.addLayout(right, 1)
-        root.addLayout(body, 1)
 
-        # Progress + Log Console
+        body_scroll = QScrollArea()
+        body_scroll.setObjectName("BodyScroll")
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body_scroll.setWidget(body_container)
+
+        # Progress + Log Console inside resizable bottom pane
+        bottom_panel = QWidget()
+        bottom_lay = QVBoxLayout(bottom_panel)
+        bottom_lay.setContentsMargins(0, 4, 0, 0)
+        bottom_lay.setSpacing(6)
+
         prog_row = QHBoxLayout()
         self.lbl_progress = QLabel("대기 중")
         self.progress_bar = QProgressBar()
@@ -271,14 +305,23 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         prog_row.addWidget(self.lbl_progress, 1)
         prog_row.addWidget(self.progress_bar, 1)
-        root.addLayout(prog_row)
+        bottom_lay.addLayout(prog_row)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumHeight(165)
+        self.log_view.setMinimumHeight(88)
         mono = QFont("Consolas" if sys.platform.startswith("win") else "Monospace", 9)
         self.log_view.setFont(mono)
-        root.addWidget(self.log_view)
+        bottom_lay.addWidget(self.log_view, 1)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(body_scroll)
+        splitter.addWidget(bottom_panel)
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([540, 140])
+        root.addWidget(splitter, 1)
 
     # ------------------------------------------------------------------ Helpers
     def append_log(self, msg: str) -> None:
@@ -488,16 +531,38 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
 
     # ------------------------------------------------------------------ Device Scan
-    def trigger_scan(self) -> None:
+    def _wait_for_active_scan(self) -> None:
+        """Stop polling and wait for any in-flight DeviceScanWorker to release the HID handle."""
+        self._poll_timer.stop()
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self.lbl_progress.setText("진행 중인 장치 스캔 완료 대기 중...")
+            QApplication.processEvents()
+            self._scan_worker.wait(5000)
+
+    def trigger_scan(self, force_inspect: bool = True) -> None:
         if self.busy:
             return
         if self._scan_worker is not None and self._scan_worker.isRunning():
             return
-        self._scan_worker = DeviceScanWorker(self.store)
+        cached_key: str | None = None
+        cached_snap = None
+        if not force_inspect and self.last_scan is not None:
+            td = self.last_scan.interlock.target_device
+            if td is not None and self.last_scan.snapshot is not None:
+                cached_key = td.device_key
+                cached_snap = self.last_scan.snapshot
+        self._scan_worker = DeviceScanWorker(
+            self.store,
+            force_inspect=force_inspect,
+            cached_device_key=cached_key,
+            cached_snapshot=cached_snap,
+        )
         self._scan_worker.finished_scan.connect(self._on_scan_finished)
         self._scan_worker.start()
 
     def _on_scan_finished(self, outcome: ScanOutcome) -> None:
+        if self.busy:
+            return
         self.last_scan = outcome
         rep = outcome.interlock
 
@@ -659,6 +724,7 @@ class MainWindow(QMainWindow):
             return
         dev = self.last_scan.interlock.target_device
         snap = self.last_scan.snapshot
+        self._wait_for_active_scan()
         try:
             with WatchmanClient.open(dev.primary_path, snap.serial) as cli:
                 comp, text = cli.read_stored_config()
@@ -674,6 +740,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "백업 완료", f"캘리브레이션 JSON이 안전하게 저장되었습니다:\n{j_path}")
         except (WatchmanHidError, OSError) as exc:
             QMessageBox.critical(self, "백업 실패", str(exc))
+        finally:
+            if not self.busy:
+                self._poll_timer.start()
 
     def _start_sync_and_build(self) -> None:
         self._set_busy(True)
@@ -759,6 +828,9 @@ class MainWindow(QMainWindow):
             if is_bl
             else ""
         )
+        # Pause background polling while the confirmation dialog is open so no new
+        # DeviceScanWorker grabs the HID pipe right before flashing starts.
+        self._poll_timer.stop()
         reply = QMessageBox.question(
             self,
             "펌웨어 스왑 확인",
@@ -771,6 +843,8 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
+            if not self.busy:
+                self._poll_timer.start()
             return
 
         plan = SwapPlan(
@@ -783,6 +857,7 @@ class MainWindow(QMainWindow):
             allow_bootloader_entry=is_bl,
         )
         self._set_busy(True)
+        self._wait_for_active_scan()
         self.progress_bar.setRange(0, 6)
         self.progress_bar.setValue(0)
         self.append_log(f"=== 스왑 시작: {profile.display_name} → {mode_kor} ===")
