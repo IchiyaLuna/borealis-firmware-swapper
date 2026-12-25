@@ -337,20 +337,76 @@ class MainWindow(QMainWindow):
     def _selected_board_type(self) -> str:
         return str(self.combo_board.currentData())
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_windows_close_enabled(self, enabled: bool) -> None:
+        """Gray out & disable the native Windows title-bar X button and system Close menu."""
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetSystemMenu.argtypes = [wintypes.HWND, wintypes.BOOL]
+            user32.GetSystemMenu.restype = wintypes.HMENU
+            user32.EnableMenuItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+            user32.EnableMenuItem.restype = wintypes.BOOL
+            user32.DrawMenuBar.argtypes = [wintypes.HWND]
+            user32.DrawMenuBar.restype = wintypes.BOOL
+
+            hwnd = wintypes.HWND(int(self.winId()))
+            hmenu = user32.GetSystemMenu(hwnd, False)
+            if hmenu:
+                sc_close = 0xF060
+                mf_bycommand = 0x00000000
+                mf_enabled = 0x00000000
+                mf_grayed = 0x00000001
+                flags = mf_bycommand | (mf_enabled if enabled else mf_grayed)
+                user32.EnableMenuItem(hmenu, sc_close, flags)
+                user32.DrawMenuBar(hwnd)
+        except Exception:
+            pass
+
+    def _set_prevent_system_sleep(self, prevent: bool) -> None:
+        """Prevent Windows automatic sleep/standby while flashing or building."""
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+            kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+            es_continuous = 0x80000000
+            es_system_required = 0x00000001
+            flags = (es_continuous | es_system_required) if prevent else es_continuous
+            kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
+
+    def _set_busy(self, busy: bool, *, lock_reason: str = "") -> None:
         self.busy = busy
         if busy:
             self._poll_timer.stop()
         else:
             self._poll_timer.start()
         self.btn_refresh.setEnabled(not busy)
+        self.btn_open_data.setEnabled(not busy)
         self.btn_sync_build.setEnabled(not busy)
         self.btn_pick_svr.setEnabled(not busy)
         self.btn_pick_app.setEnabled(not busy)
         self.btn_pick_ice.setEnabled(not busy)
+        self.usb_list.setEnabled(not busy)
+        self.edit_steamvr.setEnabled(not busy)
+        self._set_windows_close_enabled(not busy)
+        self._set_prevent_system_sleep(busy)
         if busy:
             self.combo_board.setEnabled(False)
+            if lock_reason:
+                self.setWindowTitle(f"[{lock_reason} — 종료 불가] {APP_DISPLAY_NAME} v{__version__}")
         else:
+            self.setWindowTitle(f"{APP_DISPLAY_NAME} v{__version__}")
             snap = self.last_scan.snapshot if self.last_scan else None
             rep = self.last_scan.interlock if self.last_scan else None
             lock_board = bool(
@@ -382,12 +438,18 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        if self.busy:
+            event.ignore()
+            return
         self._poll_timer.stop()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.wait(5000)
+        self._set_prevent_system_sleep(False)
         event.accept()
 
     def _open_data_folder(self) -> None:
+        if self.busy or self._in_modal_action:
+            return
         p = str(self.paths.root)
         if sys.platform.startswith("win"):
             os.startfile(p)  # type: ignore[attr-defined]
@@ -764,7 +826,14 @@ class MainWindow(QMainWindow):
         dev = self.last_scan.interlock.target_device
         snap = self.last_scan.snapshot
         self._in_modal_action = True
-        self._set_busy(True)
+        self._set_busy(True, lock_reason="플래싱 진행 중")
+        self._set_banner(
+            "BannerWarn",
+            "🔒 펌웨어 플래싱 진행 중 — 종료 및 모든 조작 잠금됨",
+            "완료될 때까지 USB 케이블을 뽑거나 PC 전원을 끄지 마세요. "
+            "안전을 위해 모든 버튼 · 창 닫기(X/Alt+F4) · PC 자동 절전이 일시 잠금되었습니다.",
+        )
+        self.lbl_verdict.setText("플래싱 진행 중... (완료 시 자동 갱신)")
         self._wait_for_active_scan()
         try:
             with WatchmanClient.open(snap.usb_path or dev.primary_path, snap.serial) as cli:
@@ -788,7 +857,7 @@ class MainWindow(QMainWindow):
     def _start_sync_and_build(self) -> None:
         if self.busy or self._in_modal_action:
             return
-        self._set_busy(True)
+        self._set_busy(True, lock_reason="동기화/빌드 중")
         self.progress_bar.setRange(0, 0)
         self.lbl_progress.setText("GitHub 동기화 및 빌드 시작...")
         self.append_log("=== Borealis 최신 Pull & 네이티브 빌드 시작 ===")
@@ -810,24 +879,26 @@ class MainWindow(QMainWindow):
             self.progress_bar.setRange(0, 0)
 
     def _on_build_succeeded(self, _outcome: SyncAndBuildOutcome) -> None:
-        self._set_busy(False)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.lbl_progress.setText("동기화 및 빌드 완료")
         self._refresh_local_build_cards()
-        self.trigger_scan()
+        QApplication.processEvents()
         QMessageBox.information(
             self,
             "빌드 완료",
             "Borealis 최신 소스(Vive Tracker 3.0 & Valve Index Controller)와 Aurora FPGA 준비가 완료되었습니다!",
         )
+        self._set_busy(False)
+        self.trigger_scan(force_inspect=True)
 
     def _on_build_failed(self, err: str) -> None:
-        self._set_busy(False)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.lbl_progress.setText("빌드 실패")
+        QApplication.processEvents()
         QMessageBox.critical(self, "동기화 / 빌드 오류", err)
+        self._set_busy(False)
 
     def _start_swap(self, target_mode: str) -> None:
         if self.busy or self._in_modal_action:
@@ -905,7 +976,14 @@ class MainWindow(QMainWindow):
             aurora_tag=aurora_tag,
             allow_bootloader_entry=is_bl,
         )
-        self._set_busy(True)
+        self._set_busy(True, lock_reason="플래싱 진행 중")
+        self._set_banner(
+            "BannerWarn",
+            "🔒 펌웨어 플래싱 진행 중 — 종료 및 모든 조작 잠금됨",
+            "완료될 때까지 USB 케이블을 뽑거나 PC 전원을 끄지 마세요. "
+            "안전을 위해 모든 버튼 · 창 닫기(X/Alt+F4) · PC 자동 절전이 일시 잠금되었습니다.",
+        )
+        self.lbl_verdict.setText("플래싱 진행 중... (완료 시 자동 갱신)")
         self._wait_for_active_scan()
         self.progress_bar.setRange(0, 6)
         self.progress_bar.setValue(0)
