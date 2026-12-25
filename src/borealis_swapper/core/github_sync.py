@@ -22,9 +22,16 @@ from borealis_swapper.config import (
     BOREALIS_GIT_URL,
     BOREALIS_OWNER,
     BOREALIS_REPO,
+    STOCK_DUMP_SPECS,
+    StockDumpFileSpec,
 )
-from borealis_swapper.core.device_db import POC_PROFILES
-from borealis_swapper.core.fw_format import TARGET_ICE40, FirmwareInfo, inspect_fw_file
+from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
+from borealis_swapper.core.fw_format import (
+    TARGET_APPLICATION,
+    TARGET_ICE40,
+    FirmwareInfo,
+    inspect_fw_file,
+)
 
 ProgressCallback = Callable[[str, int, int], None]
 
@@ -60,6 +67,18 @@ class AuroraSyncResult:
     asset_sha256: str
     extracted_dir: Path
     fpga_files: dict[str, FirmwareInfo]  # keyed by board_type ("vive_tracker_ver3", "index_controller")
+
+
+@dataclass(frozen=True)
+class StockDumpSyncResult:
+    board_type: str
+    source_label: str
+    commit_sha: str
+    dest_dir: Path
+    app_fw: FirmwareInfo
+    ice40_fw: FirmwareInfo
+    downloaded_app: bool
+    downloaded_ice40: bool
 
 
 def _http_json(url: str, timeout: int = 20) -> object:
@@ -437,4 +456,112 @@ def sync_aurora_fpga(
         asset_sha256=actual_sha,
         extracted_dir=target_dir,
         fpga_files=fpga_files,
+    )
+
+
+def _validate_stock_dump_fw(path: Path, board_type: str, expected_target: int) -> FirmwareInfo:
+    """Strictly validate a downloaded stock `.fw` file before accepting it into cache."""
+    profile = ALL_PROFILES[board_type]
+    info = inspect_fw_file(path)
+    if not info.is_valid or len(info.footers) != 1:
+        raise SyncError(
+            f"{path.name} 무결성 검사 실패: {', '.join(info.validation_errors) or '비정상 푸터 구조'}"
+        )
+    if info.target != expected_target:
+        raise SyncError(f"{path.name} 타겟 불일치: expected {expected_target}, got {info.target_name}")
+    if expected_target == TARGET_APPLICATION:
+        if not info.vector_table_valid:
+            raise SyncError(f"{path.name}이 유효한 ATSAMG55 Watchman v3 Application 이미지가 아닙니다.")
+        if info.is_borealis_app:
+            raise SyncError(f"{path.name}은 순정이 아닌 Borealis Application 이미지입니다.")
+    elif expected_target == TARGET_ICE40:
+        if info.is_aurora:
+            raise SyncError(f"{path.name}은 순정이 아닌 Aurora 패치 FPGA 이미지입니다.")
+        if not info.ice40_header or info.ice40_header.part != profile.expected_fpga_part:
+            got = info.ice40_header.part if info.ice40_header else "unknown"
+            raise SyncError(
+                f"{path.name} FPGA 패키지 불일치: expected {profile.expected_fpga_part}, got {got}"
+            )
+    return info
+
+
+def _ensure_single_stock_dump(
+    spec: StockDumpFileSpec,
+    dest_dir: Path,
+    board_type: str,
+    expected_target: int,
+    label: str,
+    progress: ProgressCallback | None = None,
+) -> tuple[FirmwareInfo, bool]:
+    dest_path = (dest_dir / Path(spec.filename).name).resolve()
+    dest_root = dest_dir.resolve()
+    if dest_root not in dest_path.parents:
+        raise SyncError(f"순정 펌웨어 저장 경로 이탈 차단: {spec.filename}")
+
+    if dest_path.is_file():
+        actual_sha = hashlib.sha256(dest_path.read_bytes()).hexdigest().lower()
+        if actual_sha == spec.sha256.lower():
+            try:
+                return _validate_stock_dump_fw(dest_path, board_type, expected_target), False
+            except SyncError:
+                dest_path.unlink(missing_ok=True)
+
+    download_file_verified(
+        spec.urls,
+        dest_path,
+        expected_sha256=spec.sha256,
+        label=label,
+        progress=progress,
+    )
+    try:
+        info = _validate_stock_dump_fw(dest_path, board_type, expected_target)
+    except SyncError:
+        dest_path.unlink(missing_ok=True)
+        raise
+    return info, True
+
+
+def sync_stock_firmware_dump(
+    board_type: str,
+    stock_cache_dir: Path,
+    progress: ProgressCallback | None = None,
+) -> StockDumpSyncResult:
+    """Download and double-verify pinned stock App + iCE40 `.fw` dumps from Nyabsi/lighthouse_flash_dumps."""
+    spec = STOCK_DUMP_SPECS.get(board_type)
+    if spec is None:
+        raise SyncError(f"지원되는 순정 펌웨어 덤프 목록에 없는 보드입니다: {board_type}")
+
+    cache_root = stock_cache_dir.resolve()
+    dest_dir = (cache_root / board_type).resolve()
+    if cache_root not in dest_dir.parents:
+        raise SyncError(f"순정 펌웨어 캐시 경로 이탈 차단: {board_type}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    profile = ALL_PROFILES[board_type]
+    app_fw, dl_app = _ensure_single_stock_dump(
+        spec.app,
+        dest_dir,
+        board_type,
+        TARGET_APPLICATION,
+        label=f"{profile.display_name} 순정 Application 다운로드",
+        progress=progress,
+    )
+    ice_fw, dl_ice = _ensure_single_stock_dump(
+        spec.ice40,
+        dest_dir,
+        board_type,
+        TARGET_ICE40,
+        label=f"{profile.display_name} 순정 iCE40 FPGA 다운로드",
+        progress=progress,
+    )
+
+    return StockDumpSyncResult(
+        board_type=board_type,
+        source_label=spec.source_label,
+        commit_sha=spec.commit_sha,
+        dest_dir=dest_dir,
+        app_fw=app_fw,
+        ice40_fw=ice_fw,
+        downloaded_app=dl_app,
+        downloaded_ice40=dl_ice,
     )

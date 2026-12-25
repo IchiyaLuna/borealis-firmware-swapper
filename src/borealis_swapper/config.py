@@ -6,6 +6,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 APP_NAME = "BorealisSwapper"
 APP_DISPLAY_NAME = "Borealis Firmware Swapper"
@@ -18,6 +19,70 @@ BOREALIS_REPO = "Borealis"
 BOREALIS_BRANCH = "master"
 BOREALIS_GIT_URL = f"https://github.com/{BOREALIS_OWNER}/{BOREALIS_REPO}.git"
 BOREALIS_API_BASE = f"https://api.github.com/repos/{BOREALIS_OWNER}/{BOREALIS_REPO}"
+
+# Upstream stock firmware dump archive linked in Nyabsi/Borealis Wiki FAQ
+# Pinned to an immutable commit SHA + per-file SHA-256 digests.
+STOCK_DUMPS_OWNER = "Nyabsi"
+STOCK_DUMPS_REPO = "lighthouse_flash_dumps"
+STOCK_DUMPS_COMMIT = "2a6d84244fe3180b83c940f23b012f8448e40cbc"
+
+
+@dataclass(frozen=True)
+class StockDumpFileSpec:
+    filename: str
+    repo_path: str
+    sha256: str
+
+    @property
+    def urls(self) -> tuple[str, ...]:
+        encoded = quote(self.repo_path, safe="/")
+        return (
+            f"https://raw.githubusercontent.com/{STOCK_DUMPS_OWNER}/{STOCK_DUMPS_REPO}/{STOCK_DUMPS_COMMIT}/{encoded}",
+            f"https://github.com/{STOCK_DUMPS_OWNER}/{STOCK_DUMPS_REPO}/raw/{STOCK_DUMPS_COMMIT}/{encoded}",
+        )
+
+
+@dataclass(frozen=True)
+class StockDumpBoardSpec:
+    board_type: str
+    source_label: str
+    commit_sha: str
+    app: StockDumpFileSpec
+    ice40: StockDumpFileSpec
+
+
+STOCK_DUMP_SPECS: dict[str, StockDumpBoardSpec] = {
+    "vive_tracker_ver3": StockDumpBoardSpec(
+        board_type="vive_tracker_ver3",
+        source_label=f"{STOCK_DUMPS_OWNER}/{STOCK_DUMPS_REPO}@{STOCK_DUMPS_COMMIT[:7]}",
+        commit_sha=STOCK_DUMPS_COMMIT,
+        app=StockDumpFileSpec(
+            filename="vive_tracker_ver3_application_v1592875850.fw",
+            repo_path="HTC Vive Tracker MV 3.0/firmware/vive_tracker_ver3_application_v1592875850.fw",
+            sha256="cbe83200cc05ad87e38fea16d36d66b64424ebad218e95d3982a110271d81b77",
+        ),
+        ice40=StockDumpFileSpec(
+            filename="vive_tracker_ver3_fpga.fw",
+            repo_path="HTC Vive Tracker MV 3.0/firmware/vive_tracker_ver3_fpga.fw",
+            sha256="9f8286a83831f2a1de6de642dc25171fac2c6829754fe695ed0d357e38d0ced1",
+        ),
+    ),
+    "index_controller": StockDumpBoardSpec(
+        board_type="index_controller",
+        source_label=f"{STOCK_DUMPS_OWNER}/{STOCK_DUMPS_REPO}@{STOCK_DUMPS_COMMIT[:7]}",
+        commit_sha=STOCK_DUMPS_COMMIT,
+        app=StockDumpFileSpec(
+            filename="index_controller_application_v1693638519.fw",
+            repo_path="Valve Index Controller Left/firmware/index_controller_application_v1693638519.fw",
+            sha256="ed5b7a3d2763a894a995a6bfad3cbdae7eb0b7cc506c3b41b30487afce90d1f0",
+        ),
+        ice40=StockDumpFileSpec(
+            filename="index_controller_fpga.fw",
+            repo_path="Valve Index Controller Left/firmware/index_controller_fpga.fw",
+            sha256="281a2a5c702fae250fdaf6adc6a2bb5bf806c02522f2e237218f41cffbe275c9",
+        ),
+    ),
+}
 
 # Official Arm Toolchain for Embedded (ATfE) 23.1.0 — matches Borealis Dockerfile
 ATFE_VERSION = "23.1.0"

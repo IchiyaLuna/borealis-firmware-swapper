@@ -13,8 +13,10 @@ from borealis_swapper.core.device_db import POC_PROFILES
 from borealis_swapper.core.github_sync import (
     AuroraSyncResult,
     SourceSyncResult,
+    StockDumpSyncResult,
     sync_aurora_fpga,
     sync_borealis_source,
+    sync_stock_firmware_dump,
 )
 from borealis_swapper.core.native_builder import (
     BuildArtifact,
@@ -215,6 +217,53 @@ class SyncAndBuildWorker(QThread):
                 artifacts[bt] = art
 
             self.succeeded.emit(SyncAndBuildOutcome(src_res, aur_res, artifacts))
+        except Exception as exc:
+            self.log_line.emit(traceback.format_exc())
+            self.failed.emit(str(exc))
+
+
+class StockDownloadWorker(QThread):
+    log_line = Signal(str)
+    progress = Signal(str, int, int)
+    succeeded = Signal(object)  # StockDumpSyncResult
+    failed = Signal(str)
+
+    def __init__(self, paths: AppPaths, board_type: str) -> None:
+        super().__init__()
+        self.paths = paths
+        self.board_type = board_type
+
+    def run(self) -> None:
+        try:
+            def prog(label: str, done: int, total: int) -> None:
+                self.progress.emit(label, done, total)
+
+            self.log_line.emit(
+                f"[{self.board_type}] Nyabsi/lighthouse_flash_dumps에서 순정 App + iCE40 펌웨어 확인 중..."
+            )
+            res = sync_stock_firmware_dump(
+                self.board_type,
+                self.paths.stock_cache_dir,
+                progress=prog,
+            )
+            app_state = "신규 다운로드" if res.downloaded_app else "로컬 캐시 검증 통과"
+            ice_state = "신규 다운로드" if res.downloaded_ice40 else "로컬 캐시 검증 통과"
+            app_crc = (
+                f"0x{res.app_fw.raw_crc32:08X}" if res.app_fw.raw_crc32 is not None else "-"
+            )
+            ice_part = res.ice40_fw.ice40_header.part if res.ice40_fw.ice40_header else "-"
+            self.log_line.emit(
+                f"   출처: {res.source_label}"
+            )
+            self.log_line.emit(
+                f"   App ({app_state}): {res.app_fw.path.name if res.app_fw.path else ''} "
+                f"(raw CRC-32={app_crc}, SHA256={res.app_fw.file_sha256[:12]}...)"
+            )
+            self.log_line.emit(
+                f"   iCE40 ({ice_state}): {res.ice40_fw.path.name if res.ice40_fw.path else ''} "
+                f"({ice_part}, SHA256={res.ice40_fw.file_sha256[:12]}...)"
+            )
+            self.succeeded.emit(res)
         except Exception as exc:
             self.log_line.emit(traceback.format_exc())
             self.failed.emit(str(exc))

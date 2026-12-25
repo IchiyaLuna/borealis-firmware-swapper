@@ -36,9 +36,16 @@ from PySide6.QtWidgets import (
 )
 
 from borealis_swapper import __version__
-from borealis_swapper.config import APP_DISPLAY_NAME, AppPaths, default_app_paths, resource_path
+from borealis_swapper.config import (
+    APP_DISPLAY_NAME,
+    STOCK_DUMP_SPECS,
+    AppPaths,
+    default_app_paths,
+    resource_path,
+)
 from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
 from borealis_swapper.core.fw_format import TARGET_APPLICATION, TARGET_ICE40, inspect_fw_file
+from borealis_swapper.core.github_sync import StockDumpSyncResult
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.steamvr_locator import (
     SteamVrInstallation,
@@ -57,6 +64,7 @@ from borealis_swapper.core.watchman_hid import WatchmanClient, WatchmanHidError
 from borealis_swapper.gui.workers import (
     DeviceScanWorker,
     ScanOutcome,
+    StockDownloadWorker,
     SyncAndBuildOutcome,
     SyncAndBuildWorker,
     SwapWorker,
@@ -76,6 +84,7 @@ class MainWindow(QMainWindow):
 
         self._scan_worker: DeviceScanWorker | None = None
         self._build_worker: SyncAndBuildWorker | None = None
+        self._stock_worker: StockDownloadWorker | None = None
         self._swap_worker: SwapWorker | None = None
 
         self.setWindowTitle(f"{APP_DISPLAY_NAME} v{__version__}")
@@ -260,6 +269,14 @@ class MainWindow(QMainWindow):
         stock_lay.addWidget(self.lbl_stock_app)
         stock_lay.addWidget(self.lbl_stock_ice)
 
+        self.btn_download_stock = QPushButton("순정 펌웨어 다운로드 (Nyabsi 덤프)")
+        self.btn_download_stock.setToolTip(
+            "Nyabsi/lighthouse_flash_dumps(고정 커밋 · SHA-256 검증)에서 선택 보드의 "
+            "순정 App + iCE40 .fw 파일을 내려받아 stock-firmware/에 저장합니다."
+        )
+        self.btn_download_stock.clicked.connect(self._start_download_stock)
+        stock_lay.addWidget(self.btn_download_stock)
+
         pick_stock_row = QHBoxLayout()
         self.btn_pick_app = QPushButton("순정 App .fw 선택")
         self.btn_pick_app.clicked.connect(lambda: self._pick_stock_fw(TARGET_APPLICATION))
@@ -398,6 +415,9 @@ class MainWindow(QMainWindow):
         self.btn_open_data.setEnabled(not busy)
         self.btn_sync_build.setEnabled(not busy)
         self.btn_pick_svr.setEnabled(not busy)
+        self.btn_download_stock.setEnabled(
+            (not busy) and (self._selected_board_type() in STOCK_DUMP_SPECS)
+        )
         self.btn_pick_app.setEnabled(not busy)
         self.btn_pick_ice.setEnabled(not busy)
         self.usb_list.setEnabled(not busy)
@@ -438,6 +458,15 @@ class MainWindow(QMainWindow):
                 "동기화 / 빌드 진행 중 — 종료 대기 필요",
                 "GitHub 동기화 또는 네이티브 컴파일/툴체인 설치가 진행 중입니다.\n"
                 "중간 강제 종료 시 툴체인·빌드 파일이 손상될 수 있으므로 완료 후 종료해 주세요.",
+            )
+            event.ignore()
+            return
+        if self._stock_worker is not None and self._stock_worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "순정 펌웨어 다운로드 진행 중 — 종료 대기 필요",
+                "순정 펌웨어 다운로드 및 무결성 검증이 진행 중입니다.\n"
+                "잠시 후 완료되면 종료해 주세요.",
             )
             event.ignore()
             return
@@ -488,32 +517,133 @@ class MainWindow(QMainWindow):
                 )
         self._update_stock_labels()
 
+    def _stock_file_origin_tag(self, path: Path, override_path: str) -> str:
+        try:
+            rp = path.resolve()
+        except OSError:
+            rp = path
+        if override_path:
+            try:
+                if rp == Path(override_path).resolve():
+                    return "[수동 지정] "
+            except OSError:
+                pass
+        try:
+            cache_root = self.paths.stock_cache_dir.resolve()
+            if cache_root in rp.parents:
+                return "[덤프 캐시] "
+        except OSError:
+            pass
+        if self.steamvr is not None:
+            try:
+                svr_root = self.steamvr.steamvr_dir.resolve()
+                if svr_root in rp.parents:
+                    return "[SteamVR] "
+            except OSError:
+                pass
+        return ""
+
     def _update_stock_labels(self) -> None:
         bt = self._selected_board_type()
         sel = self.stock_cache.get(bt)
+        ov_app, ov_ice = self.store.get_stock_override(bt)
+        self.btn_download_stock.setEnabled((not self.busy) and (bt in STOCK_DUMP_SPECS))
         if not sel:
             self.lbl_stock_app.setText("순정 App (.fw): 미확인")
             self.lbl_stock_ice.setText("순정 iCE40 (.fw): 미확인")
         else:
             if sel.app_fw and sel.app_fw.path:
                 crc = f"0x{sel.app_fw.raw_crc32:08X}" if sel.app_fw.raw_crc32 is not None else "-"
+                tag = self._stock_file_origin_tag(sel.app_fw.path, ov_app)
                 self.lbl_stock_app.setText(
-                    f"순정 App: {sel.app_fw.path.name}  (raw CRC-32={crc}, SHA256={sel.app_fw.file_sha256[:10]}...)"
+                    f"순정 App: {tag}{sel.app_fw.path.name}  (raw CRC-32={crc}, SHA256={sel.app_fw.file_sha256[:10]}...)"
                 )
             else:
                 self.lbl_stock_app.setText(
-                    "순정 App (.fw): 자동 탐색 실패 — '순정 App .fw 선택'으로 수동 지정 가능"
+                    "순정 App (.fw): 미발견 — '순정 펌웨어 다운로드' 또는 수동 선택 가능"
                 )
             if sel.ice40_fw and sel.ice40_fw.path:
                 part = sel.ice40_fw.ice40_header.part if sel.ice40_fw.ice40_header else ""
+                tag = self._stock_file_origin_tag(sel.ice40_fw.path, ov_ice)
                 self.lbl_stock_ice.setText(
-                    f"순정 iCE40: {sel.ice40_fw.path.name}  ({part}, SHA256={sel.ice40_fw.file_sha256[:10]}...)"
+                    f"순정 iCE40: {tag}{sel.ice40_fw.path.name}  ({part}, SHA256={sel.ice40_fw.file_sha256[:10]}...)"
                 )
             else:
                 self.lbl_stock_ice.setText(
-                    "순정 iCE40 (.fw): 자동 탐색 실패 — '순정 iCE40 .fw 선택'으로 수동 지정 가능"
+                    "순정 iCE40 (.fw): 미발견 — '순정 펌웨어 다운로드' 또는 수동 선택 가능"
                 )
         self._update_action_buttons()
+
+    def _start_download_stock(self) -> None:
+        if self.busy or self._in_modal_action:
+            return
+        bt = self._selected_board_type()
+        if bt not in STOCK_DUMP_SPECS:
+            QMessageBox.information(
+                self,
+                "지원되지 않는 보드",
+                f"선택한 보드({bt})는 내장 순정 덤프 목록에 없습니다. 수동 .fw 선택을 사용해 주세요.",
+            )
+            return
+        profile = ALL_PROFILES[bt]
+        self._set_busy(True, lock_reason="순정 펌웨어 다운로드 중")
+        self.progress_bar.setRange(0, 0)
+        self.lbl_progress.setText(f"{profile.display_name} 순정 펌웨어 다운로드 시작...")
+        self.append_log(f"=== {profile.display_name} 순정 펌웨어 다운로드 시작 ===")
+
+        self._stock_worker = StockDownloadWorker(self.paths, bt)
+        self._stock_worker.log_line.connect(self.append_log)
+        self._stock_worker.progress.connect(self._on_progress)
+        self._stock_worker.succeeded.connect(self._on_stock_download_succeeded)
+        self._stock_worker.failed.connect(self._on_stock_download_failed)
+        self._stock_worker.start()
+
+    def _on_stock_download_succeeded(self, res: StockDumpSyncResult) -> None:
+        # Clean up any stale/missing manual overrides so downloaded files activate cleanly
+        ov_app, ov_ice = self.store.get_stock_override(res.board_type)
+        new_ov_app = ov_app if (ov_app and Path(ov_app).is_file()) else ""
+        new_ov_ice = ov_ice if (ov_ice and Path(ov_ice).is_file()) else ""
+        if (new_ov_app, new_ov_ice) != (ov_app, ov_ice):
+            self.store.set_stock_override(res.board_type, new_ov_app, new_ov_ice)
+
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.lbl_progress.setText("순정 펌웨어 다운로드 및 무결성 검증 완료")
+        self._refresh_steamvr_and_stock()
+        QApplication.processEvents()
+
+        profile = ALL_PROFILES[res.board_type]
+        sel = self.stock_cache.get(res.board_type)
+        note = ""
+        if sel and sel.source == "override":
+            note = "\n\n참고: 기존 수동 지정 파일이 우선 적용 중입니다."
+        elif sel and sel.source == "auto_steamvr":
+            note = "\n\n참고: 로컬 SteamVR 폴더의 순정 파일이 이미 감지되어 로컬 파일이 우선 사용되며, 다운로드한 덤프는 stock-firmware/에 백업되었습니다."
+
+        QMessageBox.information(
+            self,
+            "순정 펌웨어 준비 완료",
+            f"{profile.display_name} 순정 App + iCE40 펌웨어 검증이 완료되었습니다.\n\n"
+            f"출처: {res.source_label}\n"
+            f"• App: {res.app_fw.path.name if res.app_fw.path else ''}\n"
+            f"• iCE40: {res.ice40_fw.path.name if res.ice40_fw.path else ''}\n"
+            f"저장 위치: {res.dest_dir}" + note,
+        )
+        self._set_busy(False)
+        self.trigger_scan(force_inspect=True)
+
+    def _on_stock_download_failed(self, err: str) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.lbl_progress.setText("순정 펌웨어 다운로드 실패")
+        QApplication.processEvents()
+        QMessageBox.critical(
+            self,
+            "순정 펌웨어 다운로드 오류",
+            f"순정 펌웨어를 내려받거나 검증하지 못했습니다:\n\n{err}\n\n"
+            "네트워크 상태를 확인하거나 '순정 App/iCE40 .fw 선택'으로 수동 지정할 수 있습니다.",
+        )
+        self._set_busy(False)
 
     def _pick_steamvr_dir(self) -> None:
         if self.busy or self._in_modal_action:

@@ -31,7 +31,7 @@ class StockFirmwareSelection:
     ice40_fw: FirmwareInfo | None
     app_candidates: tuple[FirmwareInfo, ...]
     ice40_candidates: tuple[FirmwareInfo, ...]
-    source: str  # "override" | "auto_steamvr" | "incomplete"
+    source: str  # "override" | "auto_steamvr" | "auto_cache" | "incomplete"
 
     @property
     def is_complete(self) -> bool:
@@ -361,9 +361,36 @@ def discover_stock_firmware(
     chosen_app = ov_app or (app_cands[0] if app_cands else None)
     chosen_ice = ov_ice or (ice_cands[0] if ice_cands else None)
 
-    source = "auto_steamvr" if (chosen_app and chosen_ice) else "incomplete"
-    if ov_app or ov_ice:
-        source = "override" if (chosen_app and chosen_ice) else "incomplete"
+    def _is_under_any(path: Path | None, roots: tuple[Path, ...]) -> bool:
+        if path is None:
+            return False
+        try:
+            rp = path.resolve()
+        except OSError:
+            return False
+        for r in roots:
+            try:
+                rr = r.resolve()
+            except OSError:
+                continue
+            if rp == rr or rr in rp.parents:
+                return True
+        return False
+
+    if not (chosen_app and chosen_ice):
+        source = "incomplete"
+    elif ov_app or ov_ice:
+        source = "override"
+    elif steamvr_dir and _is_under_any(chosen_app.path, (steamvr_dir,)) and _is_under_any(
+        chosen_ice.path, (steamvr_dir,)
+    ):
+        source = "auto_steamvr"
+    elif extra_dirs and (
+        _is_under_any(chosen_app.path, extra_dirs) or _is_under_any(chosen_ice.path, extra_dirs)
+    ):
+        source = "auto_cache"
+    else:
+        source = "auto_steamvr"
 
     return StockFirmwareSelection(
         board_type=board_type,
