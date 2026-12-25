@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "borealis-swapper"
+version = "0.1.0"
+description = "Windows GUI firmware swapper for Borealis + Aurora and stock SteamVR firmware (Vive Tracker 3.0 & Valve Index Controller PoC)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MPL-2.0"}
+dependencies = [
+    "PySide6>=6.7.0",
+    "hidapi>=0.14.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.10.0",
+]
+
+[project.gui-scripts]
+borealis-swapper = "borealis_swapper.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

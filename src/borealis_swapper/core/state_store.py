@@ -1,0 +1,287 @@
+"""Persistent JSON state store for build hashes, Aurora metadata, stock paths, and device swap history."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from borealis_swapper.core.watchman_hid import DeviceSnapshot
+
+
+@dataclass(frozen=True)
+class InstalledVerdict:
+    summary: str  # Short headline (e.g. "Borealis e512bd0 + Aurora v2 (절전 활성)")
+    mode: str  # "borealis_aurora" | "borealis_no_aurora" | "stock" | "mixed_or_unknown"
+    app_label: str
+    ice40_label: str
+    app_hash_match: str
+    ice40_hash_match: str
+    power_saving_active: bool
+
+
+class StateStore:
+    """Thread-safe-on-write atomic JSON store for Borealis Swapper."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.data: dict[str, Any] = self._load()
+
+    def _load(self) -> dict[str, Any]:
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+            except (OSError, json.JSONDecodeError):
+                pass
+        return {
+            "schema_version": 1,
+            "steamvr_dir": "",
+            "borealis_source": {},
+            "aurora_release": {},
+            "builds": {},  # board_type -> list[dict]
+            "stock_overrides": {},  # board_type -> {app_fw, ice40_fw}
+            "stock_hashes": {},  # board_type -> {app_raw_crc32, app_fw_sha256, ice40_fw_sha256}
+            "devices": {},  # serial -> dict
+        }
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def set_steamvr_dir(self, steamvr_dir: str) -> None:
+        self.data["steamvr_dir"] = steamvr_dir
+        self.save()
+
+    def get_steamvr_dir(self) -> str:
+        return str(self.data.get("steamvr_dir") or "")
+
+    def record_source(self, commit_sha: str, commit_epoch: int, message: str, method: str) -> None:
+        self.data["borealis_source"] = {
+            "commit_sha": commit_sha,
+            "short_sha": commit_sha[:7],
+            "commit_epoch": commit_epoch,
+            "message": message,
+            "method": method,
+            "synced_at": int(time.time()),
+        }
+        self.save()
+
+    def record_aurora(
+        self,
+        tag_name: str,
+        asset_name: str,
+        asset_sha256: str,
+        extracted_dir: Path,
+        files_meta: dict[str, dict[str, Any]],
+    ) -> None:
+        self.data["aurora_release"] = {
+            "tag_name": tag_name,
+            "asset_name": asset_name,
+            "asset_sha256": asset_sha256,
+            "extracted_dir": str(extracted_dir),
+            "files": files_meta,
+            "synced_at": int(time.time()),
+        }
+        self.save()
+
+    def record_build(
+        self,
+        board_type: str,
+        commit_sha: str,
+        build_epoch: int,
+        fw_path: Path,
+        bin_path: Path,
+        app_raw_size: int,
+        app_raw_crc32: int,
+        fw_sha256: str,
+    ) -> None:
+        builds = self.data.setdefault("builds", {}).setdefault(board_type, [])
+        entry = {
+            "board_type": board_type,
+            "commit_sha": commit_sha,
+            "short_sha": commit_sha[:7],
+            "build_epoch": build_epoch,
+            "fw_path": str(fw_path),
+            "bin_path": str(bin_path),
+            "app_raw_size": app_raw_size,
+            "app_raw_crc32": f"0x{app_raw_crc32:08X}",
+            "fw_sha256": fw_sha256,
+            "built_at": int(time.time()),
+        }
+        # Keep newest build first; deduplicate by (commit_sha, app_raw_crc32)
+        builds = [
+            b
+            for b in builds
+            if not (b.get("commit_sha") == commit_sha and b.get("app_raw_crc32") == entry["app_raw_crc32"])
+        ]
+        builds.insert(0, entry)
+        self.data["builds"][board_type] = builds[:20]
+        self.save()
+
+    def latest_build(self, board_type: str) -> dict[str, Any] | None:
+        builds = self.data.get("builds", {}).get(board_type, [])
+        return builds[0] if builds else None
+
+    def find_build_by_crc32(self, board_type: str, crc32: int) -> dict[str, Any] | None:
+        needle = f"0x{crc32:08x}"
+        for b in self.data.get("builds", {}).get(board_type, []):
+            if str(b.get("app_raw_crc32", "")).lower() == needle:
+                return b
+        return None
+
+    def set_stock_override(self, board_type: str, app_fw: str, ice40_fw: str) -> None:
+        self.data.setdefault("stock_overrides", {})[board_type] = {
+            "app_fw": app_fw,
+            "ice40_fw": ice40_fw,
+        }
+        self.save()
+
+    def get_stock_override(self, board_type: str) -> tuple[str, str]:
+        ov = self.data.get("stock_overrides", {}).get(board_type, {})
+        return str(ov.get("app_fw") or ""), str(ov.get("ice40_fw") or "")
+
+    def record_stock_hashes(
+        self,
+        board_type: str,
+        app_raw_crc32: int | None,
+        app_fw_sha256: str,
+        ice40_fw_sha256: str,
+    ) -> None:
+        self.data.setdefault("stock_hashes", {})[board_type] = {
+            "app_raw_crc32": f"0x{app_raw_crc32:08X}" if app_raw_crc32 is not None else "",
+            "app_fw_sha256": app_fw_sha256,
+            "ice40_fw_sha256": ice40_fw_sha256,
+        }
+        self.save()
+
+    def record_device_backup(self, serial: str, backup_path: Path) -> None:
+        dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+        dev["calibration_backup_path"] = str(backup_path)
+        dev["calibration_backed_up_at"] = int(time.time())
+        self.save()
+
+    def record_device_swap(
+        self,
+        serial: str,
+        board_type: str,
+        target_mode: str,  # "borealis" | "stock"
+        app_crc32: int | None,
+        ice40_flash_crc32: int | None,
+        app_fw_sha256: str,
+        ice40_fw_sha256: str,
+        commit_sha: str | None = None,
+        aurora_tag: str | None = None,
+    ) -> None:
+        dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+        dev["board_type"] = board_type
+        dev["last_mode"] = target_mode
+        dev["last_swap_at"] = int(time.time())
+        if app_crc32 is not None:
+            dev["last_app_crc32"] = f"0x{app_crc32:08X}"
+        if ice40_flash_crc32 is not None:
+            dev["last_ice40_flash_crc32"] = f"0x{ice40_flash_crc32:08X}"
+            dev["last_ice40_kind"] = "aurora" if target_mode == "borealis" else "stock"
+        history = dev.setdefault("history", [])
+        history.insert(
+            0,
+            {
+                "at": int(time.time()),
+                "mode": target_mode,
+                "commit_sha": commit_sha or "",
+                "aurora_tag": aurora_tag or "",
+                "app_crc32": f"0x{app_crc32:08X}" if app_crc32 is not None else "",
+                "ice40_flash_crc32": f"0x{ice40_flash_crc32:08X}" if ice40_flash_crc32 is not None else "",
+                "app_fw_sha256": app_fw_sha256,
+                "ice40_fw_sha256": ice40_fw_sha256,
+            },
+        )
+        dev["history"] = history[:25]
+        self.save()
+
+    def resolve_installed_status(self, snapshot: DeviceSnapshot) -> InstalledVerdict:
+        """Cross-reference live HID snapshot against build/stock CRC-32 & Aurora state."""
+        board_type = snapshot.identity.profile.board_type if snapshot.identity.profile else ""
+        app_reg = snapshot.app_region
+        ice_reg = snapshot.ice40_region
+        dev_rec = self.data.get("devices", {}).get(snapshot.serial, {})
+
+        # 1) Application verdict via `info` + exact on-flash CRC-32 match
+        app_crc_hex = f"0x{app_reg.crc32:08X}" if app_reg else "미확인"
+        matched_build = self.find_build_by_crc32(board_type, app_reg.crc32) if (board_type and app_reg) else None
+        stock_crc = str(self.data.get("stock_hashes", {}).get(board_type, {}).get("app_raw_crc32", "")).lower()
+
+        if snapshot.is_borealis:
+            if matched_build:
+                app_label = f"Borealis ({matched_build['short_sha']})"
+                app_hash_match = f"CRC-32 일치 ({app_crc_hex} → 커밋 {matched_build['short_sha']})"
+            else:
+                app_label = f"Borealis (외부/이전 빌드, {snapshot.version_report.fw_date_utc})"
+                app_hash_match = f"온플래시 CRC-32: {app_crc_hex} (로컬 빌드 DB에 없음)"
+        else:
+            git_str = snapshot.console_info.git_tag or "stock"
+            app_label = f"순정 Valve/HTC Watchman v3 ({git_str})"
+            if app_reg and stock_crc and app_crc_hex.lower() == stock_crc:
+                app_hash_match = f"순정 SteamVR CRC-32 일치 ({app_crc_hex})"
+            else:
+                app_hash_match = f"온플래시 CRC-32: {app_crc_hex}"
+
+        # 2) iCE40 FPGA verdict via boot log `FPGA: Borealis design N` + beam status + recorded flash CRC-32
+        ice_crc_hex = f"0x{ice_reg.crc32:08X}" if ice_reg else "미확인"
+        rec_ice_crc = str(dev_rec.get("last_ice40_flash_crc32") or "").lower()
+        req_design = snapshot.identity.profile.required_sleep_design if snapshot.identity.profile else 0
+        aurora_detected = False
+        if snapshot.aurora_design_log and snapshot.aurora_design_log >= req_design:
+            aurora_detected = True
+            ice40_label = f"Aurora FPGA (design v{snapshot.aurora_design_log})"
+        elif snapshot.beam_status and snapshot.beam_status.fpga_can_sleep and snapshot.is_borealis:
+            aurora_detected = True
+            ice40_label = f"Aurora FPGA (TS4631 슬립 활성, design >= {req_design})"
+        elif ice_reg and rec_ice_crc == ice_crc_hex.lower() and dev_rec.get("last_ice40_kind") == "aurora":
+            aurora_detected = True
+            ice40_label = "Aurora FPGA (이전 스왑 CRC-32 일치)"
+        elif snapshot.is_borealis and snapshot.beam_status and not snapshot.beam_status.fpga_can_sleep:
+            ice40_label = "순정 Valve iCE40 FPGA (TS4631 슬립 불가)"
+        else:
+            ice40_label = "순정 Valve iCE40 FPGA (추정)"
+
+        if ice_reg and rec_ice_crc == ice_crc_hex.lower():
+            ice40_hash_match = f"스왑 기록 CRC-32 일치 ({ice_crc_hex}, {ice_reg.used_bytes:,}B)"
+        elif ice_reg:
+            ice40_hash_match = f"온플래시 CRC-32: {ice_crc_hex} ({ice_reg.used_bytes:,}B)"
+        else:
+            ice40_hash_match = "파티션 CRC 미확인"
+
+        power_ok = bool(
+            snapshot.is_borealis
+            and aurora_detected
+            and (snapshot.beam_status is None or snapshot.beam_status.mode == "on")
+        )
+
+        if snapshot.is_borealis and aurora_detected:
+            mode = "borealis_aurora"
+            summary = f"{app_label} + {ice40_label}"
+        elif snapshot.is_borealis and not aurora_detected:
+            mode = "borealis_no_aurora"
+            summary = f"{app_label} (주의: Aurora FPGA 미적용 — 절전 꺼짐)"
+        elif not snapshot.is_borealis and not aurora_detected:
+            mode = "stock"
+            summary = "순정 SteamVR 펌웨어 (Stock App + Stock FPGA)"
+        else:
+            mode = "mixed_or_unknown"
+            summary = f"혼합 상태: {app_label} + {ice40_label}"
+
+        return InstalledVerdict(
+            summary=summary,
+            mode=mode,
+            app_label=app_label,
+            ice40_label=ice40_label,
+            app_hash_match=app_hash_match,
+            ice40_hash_match=ice40_hash_match,
+            power_saving_active=power_ok,
+        )

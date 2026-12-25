@@ -1,0 +1,467 @@
+"""Zero-Docker, Zero-WSL2, Zero-Make native Python build driver for Borealis.
+
+1. Automatically downloads & SHA-256 verifies Arm Toolchain for Embedded (ATfE 23.1.0)
+   for Windows x86_64 (or Linux x86_64 during dev/testing).
+2. Dynamically parses Borealis's upstream `Makefile` (ASF/FreeRTOS/uzlib source lists
+   and include paths) so upstream file additions are picked up automatically.
+3. Patches `core_cmFunc.h` in Python (` : "vfpcc"` removal), compiles all C files in
+   parallel with `clang`, links via response file (`@objects.rsp` — avoids Windows 32 KB
+   command-line limit), extracts `.bin` via `llvm-objcopy`, and packs Watchman `.fw`
+   deterministically with `SOURCE_DATE_EPOCH`.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from borealis_swapper.config import ToolchainSpec, current_toolchain_spec
+from borealis_swapper.core.fw_format import (
+    FirmwareInfo,
+    crc32_u32,
+    inspect_fw_file,
+    pack_application_fw,
+)
+from borealis_swapper.core.github_sync import ProgressCallback, download_file_verified
+
+LogCallback = Callable[[str], None]
+
+
+class BuildError(RuntimeError):
+    """Raised when toolchain setup, Makefile parsing, compilation, or linking fails."""
+
+
+@dataclass(frozen=True)
+class ToolchainBinaries:
+    root: Path
+    clang: Path
+    objcopy: Path
+    size: Path
+
+
+@dataclass(frozen=True)
+class MakefilePlan:
+    asf_dir: str
+    rtos_dir: str
+    uzlib_dir: str
+    asf_srcs: tuple[str, ...]
+    rtos_srcs: tuple[str, ...]
+    uzlib_srcs: tuple[str, ...]
+    asf_inc: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BuildArtifact:
+    board_type: str
+    commit_sha: str
+    build_epoch: int
+    elf_path: Path
+    bin_path: Path
+    fw_path: Path
+    fw_info: FirmwareInfo
+    size_summary: str
+
+
+def _parse_makefile_vars(makefile_text: str) -> dict[str, str]:
+    """Parse simple `VAR := val` and backslash-continued multiline assignments."""
+    lines = makefile_text.splitlines()
+    joined: list[str] = []
+    buf = ""
+    for line in lines:
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+        else:
+            buf += stripped
+            joined.append(buf)
+            buf = ""
+    if buf:
+        joined.append(buf)
+
+    vars_out: dict[str, str] = {}
+    assign_re = re.compile(r"^([A-Za-z0-9_]+)\s*(?::=|\?=|=)\s*(.*)$")
+    for line in joined:
+        if not line or line.lstrip().startswith("#"):
+            continue
+        m = assign_re.match(line)
+        if m:
+            name, val = m.group(1), m.group(2).strip()
+            # Strip trailing inline comments outside quotes
+            if " #" in val:
+                val = val.split(" #", 1)[0].strip()
+            vars_out[name] = val
+    return vars_out
+
+
+def parse_borealis_makefile(repo_dir: Path) -> MakefilePlan:
+    """Dynamically extract ASF/RTOS/UZLIB source and include lists from Borealis Makefile."""
+    mk = repo_dir / "Makefile"
+    if not mk.is_file():
+        raise BuildError(f"Borealis Makefile을 찾을 수 없습니다: {mk}")
+
+    v = _parse_makefile_vars(mk.read_text(encoding="utf-8"))
+    required = ("ASF", "RTOS", "UZLIB", "ASF_SRCS", "RTOS_SRCS", "UZLIB_SRCS", "ASF_INC")
+    missing = [k for k in required if not v.get(k)]
+    if missing:
+        raise BuildError(f"Makefile에서 필수 변수를 파싱하지 못했습니다: {', '.join(missing)}")
+
+    return MakefilePlan(
+        asf_dir=v["ASF"],
+        rtos_dir=v["RTOS"],
+        uzlib_dir=v["UZLIB"],
+        asf_srcs=tuple(v["ASF_SRCS"].split()),
+        rtos_srcs=tuple(v["RTOS_SRCS"].split()),
+        uzlib_srcs=tuple(v["UZLIB_SRCS"].split()),
+        asf_inc=tuple(v["ASF_INC"].split()),
+    )
+
+
+def resolve_board_build_inputs(
+    repo_dir: Path,
+    board_type: str,
+    cmsis_dir: Path,
+) -> tuple[list[Path], set[Path], list[Path]]:
+    """Resolve all C source files, OURS subset, and include directories for a board."""
+    plan = parse_borealis_makefile(repo_dir)
+
+    board_header = repo_dir / "include" / "board" / f"board_{board_type}.h"
+    board_src = repo_dir / "src" / "board" / f"board_{board_type}.c"
+    if not board_header.is_file() or not board_src.is_file():
+        raise BuildError(f"보드 파일 누락: {board_header.name} / {board_src.name}")
+
+    # OURS: all src/**/*.c except src/board/* + board_<BOARD_TYPE>.c
+    src_root = repo_dir / "src"
+    board_dir = src_root / "board"
+    ours_list: list[Path] = sorted(
+        p for p in src_root.rglob("*.c") if board_dir not in p.parents
+    )
+    ours_list.append(board_src)
+    ours_set = set(ours_list)
+
+    thirdparty_srcs: list[Path] = []
+    for base, rels in (
+        (repo_dir / plan.asf_dir, plan.asf_srcs),
+        (repo_dir / plan.rtos_dir, plan.rtos_srcs),
+        (repo_dir / plan.uzlib_dir, plan.uzlib_srcs),
+    ):
+        for rel in rels:
+            p = base / rel
+            if not p.is_file():
+                raise BuildError(f"소스 파일을 찾을 수 없습니다: {p}")
+            thirdparty_srcs.append(p)
+
+    all_srcs = ours_list + thirdparty_srcs
+
+    # Include paths (exact order from Borealis Makefile)
+    inc_root = repo_dir / "include"
+    inc_subdirs = sorted([inc_root] + [p for p in inc_root.rglob("*") if p.is_dir()])
+    inc_dirs: list[Path] = [
+        repo_dir / "conf",
+        *inc_subdirs,
+        cmsis_dir,
+        repo_dir / plan.uzlib_dir,
+        repo_dir / "thirdparty" / "json.h",
+        repo_dir / plan.rtos_dir / "include",
+        repo_dir / plan.rtos_dir / "portable" / "GCC" / "ARM_CM4F",
+        *[
+            repo_dir / plan.asf_dir / rel
+            for rel in plan.asf_inc
+            if (repo_dir / plan.asf_dir / rel).is_dir()
+        ],
+    ]
+    return all_srcs, ours_set, inc_dirs
+
+
+def _find_toolchain_binaries(toolchain_root: Path) -> ToolchainBinaries | None:
+    exe = ".exe" if sys.platform.startswith("win") else ""
+    candidates = [toolchain_root] + [p for p in toolchain_root.iterdir() if p.is_dir()] if toolchain_root.is_dir() else []
+    for base in candidates:
+        bin_dir = base / "bin"
+        clang = bin_dir / f"clang{exe}"
+        objcopy = bin_dir / f"llvm-objcopy{exe}"
+        size = bin_dir / f"llvm-size{exe}"
+        if clang.is_file() and objcopy.is_file() and size.is_file():
+            return ToolchainBinaries(root=base, clang=clang, objcopy=objcopy, size=size)
+    return None
+
+
+def ensure_toolchain(
+    toolchains_dir: Path,
+    spec: ToolchainSpec | None = None,
+    progress: ProgressCallback | None = None,
+    log: LogCallback | None = None,
+) -> ToolchainBinaries:
+    """Ensure Arm Toolchain for Embedded (ATfE 23.1.0) is installed and verified."""
+    spec = spec or current_toolchain_spec()
+    install_dir = toolchains_dir / f"atfe-{spec.version}"
+    existing = _find_toolchain_binaries(install_dir)
+    if existing is not None:
+        return existing
+
+    archive_path = toolchains_dir / spec.filename
+    if log:
+        log(f"ARM LLVM 툴체인({spec.filename}) 자동 설치를 시작합니다 (최초 1회)...")
+
+    download_file_verified(
+        spec.urls,
+        archive_path,
+        expected_sha256=spec.sha256,
+        label=f"ARM LLVM {spec.version} 다운로드",
+        progress=progress,
+        timeout=300,
+    )
+
+    if progress:
+        progress(f"ARM LLVM {spec.version} 압축 해제 중...", 0, 0)
+
+    staging = toolchains_dir / f".atfe-{spec.version}.staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+
+    skip_top = {"docs", "samples", "share"}
+    try:
+        if spec.archive_type == "zip":
+            with zipfile.ZipFile(archive_path) as zf:
+                members = zf.infolist()
+                total = len(members)
+                for idx, member in enumerate(members, 1):
+                    parts = Path(member.filename).parts
+                    # Strip top-level folder (ATfE-23.1.0-...)
+                    rel_parts = parts[1:] if len(parts) > 1 else parts
+                    if not rel_parts or rel_parts[0] in skip_top:
+                        continue
+                    target = staging.joinpath(*rel_parts)
+                    if member.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(member) as src, target.open("wb") as dst:
+                            shutil.copyfileobj(src, dst, length=256 * 1024)
+                    if progress and idx % 200 == 0:
+                        progress(f"ARM LLVM {spec.version} 압축 해제 중...", idx, total)
+        else:
+            with tarfile.open(archive_path, mode="r:xz") as tf:
+                members = tf.getmembers()
+                total = len(members)
+                for idx, member in enumerate(members, 1):
+                    parts = Path(member.name).parts
+                    rel_parts = parts[1:] if len(parts) > 1 else parts
+                    if not rel_parts or rel_parts[0] in skip_top:
+                        continue
+                    member.name = str(Path(*rel_parts))
+                    tf.extract(member, staging, filter="tar")
+                    if progress and idx % 200 == 0:
+                        progress(f"ARM LLVM {spec.version} 압축 해제 중...", idx, total)
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+    if install_dir.exists():
+        shutil.rmtree(install_dir)
+    staging.rename(install_dir)
+
+    bins = _find_toolchain_binaries(install_dir)
+    if bins is None:
+        raise BuildError(f"툴체인 압축 해제 후 clang 실행 파일을 찾을 수 없습니다: {install_dir}")
+    if log:
+        log(f"ARM LLVM 툴체인 준비 완료: {bins.clang}")
+    return bins
+
+
+def _prepare_patched_cmsis(repo_dir: Path, plan: MakefilePlan, cmsis_dir: Path) -> None:
+    """Copy CMSIS headers and patch ` : "vfpcc"` out of core_cmFunc.h (no sed needed)."""
+    src_cmsis = repo_dir / plan.asf_dir / "thirdparty" / "CMSIS" / "Include"
+    if not src_cmsis.is_dir():
+        raise BuildError(f"CMSIS 헤더 폴더를 찾을 수 없습니다: {src_cmsis}")
+    cmsis_dir.mkdir(parents=True, exist_ok=True)
+    for hdr in src_cmsis.glob("*.h"):
+        dst = cmsis_dir / hdr.name
+        text = hdr.read_text(encoding="utf-8", errors="replace")
+        if hdr.name == "core_cmFunc.h":
+            text = text.replace(' : "vfpcc"', "")
+        dst.write_text(text, encoding="utf-8")
+
+
+def build_borealis_firmware(
+    repo_dir: Path,
+    board_type: str,
+    output_dir: Path,
+    toolchain: ToolchainBinaries,
+    commit_sha: str,
+    build_epoch: int | None = None,
+    progress: ProgressCallback | None = None,
+    log: LogCallback | None = None,
+) -> BuildArtifact:
+    """Compile and pack Borealis application firmware natively without Docker/WSL2/make."""
+    epoch = int(time.time()) if build_epoch is None else int(build_epoch)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    obj_dir = output_dir / "obj"
+    cmsis_dir = output_dir / "cmsis"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+
+    plan = parse_borealis_makefile(repo_dir)
+    _prepare_patched_cmsis(repo_dir, plan, cmsis_dir)
+    all_srcs, ours_set, inc_dirs = resolve_board_build_inputs(repo_dir, board_type, cmsis_dir)
+
+    cpu_flags = [
+        "--target=arm-none-eabi",
+        "-mcpu=cortex-m4",
+        "-mthumb",
+        "-mfpu=fpv4-sp-d16",
+        "-mfloat-abi=hard",
+    ]
+    base_cflags = [
+        *cpu_flags,
+        "-std=gnu11",
+        "-Os",
+        "-g",
+        f"-ffile-prefix-map={repo_dir.resolve().as_posix()}=.",
+        f"-ffile-prefix-map={toolchain.root.resolve().as_posix()}=toolchain",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-builtin",
+        "-D__SAMG55G19__",
+        "-DBOARD=USER_BOARD",
+        f'-DBOARD_HEADER="board_{board_type}.h"',
+        *[f"-I{d}" for d in inc_dirs],
+    ]
+
+    cflags_creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    total_files = len(all_srcs)
+    if log:
+        log(f"[{board_type}] 총 {total_files}개 C 소스 병렬 컴파일 시작 (BUILD_TIME={epoch})...")
+
+    obj_paths: list[Path] = []
+    compile_tasks: list[tuple[Path, Path, list[str]]] = []
+    for src in all_srcs:
+        obj = obj_dir / (src.stem + ".o")
+        obj_paths.append(obj)
+        extra: list[str] = []
+        if src in ours_set:
+            extra.extend(["-Wall", "-Wextra"])
+        if src.name == "sob.c":
+            extra.append("-ffp-contract=off")
+        elif src.name == "system_samg55.c":
+            extra.append("-DSystemInit=asf_SystemInit")
+        elif src.name == "identity.c":
+            extra.append(f"-DBUILD_TIME={epoch}u")
+
+        cmd = [str(toolchain.clang), *base_cflags, *extra, "-c", "-o", str(obj), str(src)]
+        compile_tasks.append((src, obj, cmd))
+
+    def _compile_one(item: tuple[Path, Path, list[str]]) -> tuple[Path, int, str]:
+        src, _obj, cmd = item
+        cp = subprocess.run(
+            cmd,
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=cflags_creation,
+        )
+        return src, cp.returncode, (cp.stdout + cp.stderr).strip()
+
+    workers = max(1, min(os.cpu_count() or 4, 16))
+    completed = 0
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_compile_one, t) for t in compile_tasks]
+        for fut in concurrent.futures.as_completed(futures):
+            src, rc, output = fut.result()
+            completed += 1
+            if progress:
+                progress(f"컴파일 중 ({board_type}): {src.name}", completed, total_files)
+            if rc != 0:
+                errors.append(f"{src.name}:\n{output}")
+
+    if errors:
+        raise BuildError("컴파일 오류 발생:\n" + "\n\n".join(errors[:5]))
+
+    # Link via response file to avoid Windows 32 KB command-line length limit
+    elf_path = output_dir / "firmware.elf"
+    bin_path = output_dir / "firmware.bin"
+    fw_path = output_dir / "firmware.fw"
+    rsp_path = output_dir / "objects.rsp"
+    rsp_path.write_text(
+        "\n".join(f'"{p.as_posix()}"' for p in obj_paths) + "\n",
+        encoding="utf-8",
+    )
+
+    if progress:
+        progress(f"링크 중 ({board_type})...", total_files, total_files)
+    link_cmd = [
+        str(toolchain.clang),
+        *cpu_flags,
+        "-nostartfiles",
+        "-T",
+        str(repo_dir / "linker.ld"),
+        "-Wl,--gc-sections,--nmagic",
+        "-o",
+        str(elf_path),
+        f"@{rsp_path}",
+    ]
+    cp_link = subprocess.run(
+        link_cmd,
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=cflags_creation,
+    )
+    if cp_link.returncode != 0:
+        raise BuildError(f"링크 실패:\n{cp_link.stdout}\n{cp_link.stderr}")
+
+    cp_objcopy = subprocess.run(
+        [str(toolchain.objcopy), "-O", "binary", str(elf_path), str(bin_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=cflags_creation,
+    )
+    if cp_objcopy.returncode != 0:
+        raise BuildError(f"llvm-objcopy 실패:\n{cp_objcopy.stderr}")
+
+    cp_size = subprocess.run(
+        [str(toolchain.size), str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=cflags_creation,
+    )
+    size_summary = cp_size.stdout.strip()
+
+    raw_bin = bin_path.read_bytes()
+    fw_bytes = pack_application_fw(raw_bin, timestamp_epoch=epoch)
+    fw_path.write_bytes(fw_bytes)
+
+    fw_info = inspect_fw_file(fw_path)
+    if not fw_info.is_valid:
+        raise BuildError(f"생성된 firmware.fw 검증 실패: {', '.join(fw_info.validation_errors)}")
+
+    if log:
+        log(
+            f"[{board_type}] 빌드 완료! raw={len(raw_bin):,}B "
+            f"(CRC32=0x{crc32_u32(raw_bin):08X}), fw={len(fw_bytes):,}B "
+            f"(SHA256={fw_info.file_sha256[:12]}...)"
+        )
+
+    return BuildArtifact(
+        board_type=board_type,
+        commit_sha=commit_sha,
+        build_epoch=epoch,
+        elf_path=elf_path,
+        bin_path=bin_path,
+        fw_path=fw_path,
+        fw_info=fw_info,
+        size_summary=size_summary,
+    )

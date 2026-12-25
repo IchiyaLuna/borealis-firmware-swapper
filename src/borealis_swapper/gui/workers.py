@@ -1,0 +1,214 @@
+"""Background QThread workers so USB HID I/O, GitHub downloads, clang builds, and flashing never freeze the GUI."""
+
+from __future__ import annotations
+
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtCore import QThread, Signal
+
+from borealis_swapper.config import AppPaths
+from borealis_swapper.core.device_db import POC_PROFILES
+from borealis_swapper.core.github_sync import (
+    AuroraSyncResult,
+    SourceSyncResult,
+    sync_aurora_fpga,
+    sync_borealis_source,
+)
+from borealis_swapper.core.native_builder import (
+    BuildArtifact,
+    build_borealis_firmware,
+    ensure_toolchain,
+)
+from borealis_swapper.core.state_store import InstalledVerdict, StateStore
+from borealis_swapper.core.steamvr_locator import SteamVrInstallation
+from borealis_swapper.core.swap_engine import SwapEngine, SwapPlan, SwapResult
+from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock
+from borealis_swapper.core.watchman_hid import DeviceSnapshot, WatchmanClient, WatchmanHidError
+
+
+@dataclass(frozen=True)
+class ScanOutcome:
+    interlock: InterlockReport
+    snapshot: DeviceSnapshot | None
+    verdict: InstalledVerdict | None
+    inspect_error: str | None
+
+
+class DeviceScanWorker(QThread):
+    finished_scan = Signal(object)  # ScanOutcome
+
+    def __init__(self, store: StateStore) -> None:
+        super().__init__()
+        self.store = store
+
+    def run(self) -> None:
+        try:
+            interlock = evaluate_interlock()
+        except Exception as exc:
+            interlock = InterlockReport(
+                devices=(),
+                steamvr_running=False,
+                steamvr_processes=(),
+                safe_for_flash=False,
+                safe_mode="blocked",
+                target_device=None,
+                block_reasons=(f"USB 장치 스캔 오류: {exc}",),
+            )
+            self.finished_scan.emit(ScanOutcome(interlock, None, None, str(exc)))
+            return
+
+        snapshot: DeviceSnapshot | None = None
+        verdict: InstalledVerdict | None = None
+        inspect_err: str | None = None
+
+        if (
+            interlock.target_device is not None
+            and interlock.target_device.kind == "watchman_v3_app"
+            and not interlock.steamvr_running
+        ):
+            try:
+                with WatchmanClient.open(
+                    interlock.target_device.primary_path,
+                    interlock.target_device.serial,
+                ) as cli:
+                    snapshot = cli.inspect_device()
+                verdict = self.store.resolve_installed_status(snapshot)
+            except (WatchmanHidError, OSError) as exc:
+                inspect_err = str(exc)
+
+        self.finished_scan.emit(ScanOutcome(interlock, snapshot, verdict, inspect_err))
+
+
+@dataclass(frozen=True)
+class SyncAndBuildOutcome:
+    source: SourceSyncResult
+    aurora: AuroraSyncResult
+    artifacts: dict[str, BuildArtifact]
+
+
+class SyncAndBuildWorker(QThread):
+    log_line = Signal(str)
+    progress = Signal(str, int, int)
+    succeeded = Signal(object)  # SyncAndBuildOutcome
+    failed = Signal(str)
+
+    def __init__(self, paths: AppPaths, store: StateStore, board_types: tuple[str, ...]) -> None:
+        super().__init__()
+        self.paths = paths
+        self.store = store
+        self.board_types = board_types
+
+    def run(self) -> None:
+        try:
+            def prog(label: str, done: int, total: int) -> None:
+                self.progress.emit(label, done, total)
+
+            def log(msg: str) -> None:
+                self.log_line.emit(msg)
+
+            log("1) GitHub에서 Borealis 최신 소스 동기화 중...")
+            src_res = sync_borealis_source(self.paths.repo_dir, progress=prog)
+            log(
+                f"   소스 준비 완료: {src_res.commit.short_sha} "
+                f"({src_res.commit.date_iso}, 방식={src_res.method}) — {src_res.commit.message}"
+            )
+            self.store.record_source(
+                src_res.commit.sha,
+                src_res.commit.timestamp_epoch,
+                src_res.commit.message,
+                src_res.method,
+            )
+
+            log("2) GitHub Releases에서 Aurora FPGA 비트스트림 확인 중...")
+            aur_res = sync_aurora_fpga(self.paths.aurora_dir, progress=prog)
+            files_meta = {}
+            for bt, info in aur_res.fpga_files.items():
+                files_meta[bt] = {
+                    "path": str(info.path),
+                    "file_sha256": info.file_sha256,
+                    "file_crc32": f"0x{info.file_crc32:08X}",
+                    "raw_crc32": f"0x{info.raw_crc32:08X}" if info.raw_crc32 is not None else "",
+                    "aurora_design": info.aurora_design,
+                    "fpga_part": info.ice40_header.part if info.ice40_header else "",
+                }
+                log(
+                    f"   Aurora 검증 완료 [{bt}]: {info.path.name if info.path else ''} "
+                    f"(design v{info.aurora_design}, {info.ice40_header.part if info.ice40_header else ''}, "
+                    f"SHA256={info.file_sha256[:12]}...)"
+                )
+            self.store.record_aurora(
+                aur_res.tag_name,
+                aur_res.asset_name,
+                aur_res.asset_sha256,
+                aur_res.extracted_dir,
+                files_meta,
+            )
+
+            log("3) 네이티브 ARM LLVM 툴체인(ATfE 23.1.0) 확인 중...")
+            toolchain = ensure_toolchain(self.paths.toolchains_dir, progress=prog, log=log)
+
+            artifacts: dict[str, BuildArtifact] = {}
+            targets = self.board_types or tuple(p.board_type for p in POC_PROFILES)
+            for bt in targets:
+                out_dir = self.paths.builds_dir / f"{bt}_{src_res.commit.short_sha}"
+                art = build_borealis_firmware(
+                    repo_dir=src_res.repo_dir,
+                    board_type=bt,
+                    output_dir=out_dir,
+                    toolchain=toolchain,
+                    commit_sha=src_res.commit.sha,
+                    build_epoch=src_res.commit.timestamp_epoch or None,
+                    progress=prog,
+                    log=log,
+                )
+                self.store.record_build(
+                    board_type=bt,
+                    commit_sha=art.commit_sha,
+                    build_epoch=art.build_epoch,
+                    fw_path=art.fw_path,
+                    bin_path=art.bin_path,
+                    app_raw_size=art.fw_info.raw_size or 0,
+                    app_raw_crc32=art.fw_info.raw_crc32 or 0,
+                    fw_sha256=art.fw_info.file_sha256,
+                )
+                artifacts[bt] = art
+
+            self.succeeded.emit(SyncAndBuildOutcome(src_res, aur_res, artifacts))
+        except Exception as exc:
+            self.log_line.emit(traceback.format_exc())
+            self.failed.emit(str(exc))
+
+
+class SwapWorker(QThread):
+    log_line = Signal(str)
+    step_changed = Signal(int, int, str)
+    succeeded = Signal(object)  # SwapResult
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        paths: AppPaths,
+        store: StateStore,
+        steamvr: SteamVrInstallation,
+        plan: SwapPlan,
+    ) -> None:
+        super().__init__()
+        self.paths = paths
+        self.store = store
+        self.steamvr = steamvr
+        self.plan = plan
+
+    def run(self) -> None:
+        try:
+            engine = SwapEngine(self.paths, self.store, self.steamvr)
+            res: SwapResult = engine.execute_swap(
+                self.plan,
+                log=self.log_line.emit,
+                step_cb=self.step_changed.emit,
+            )
+            self.succeeded.emit(res)
+        except Exception as exc:
+            self.log_line.emit(traceback.format_exc())
+            self.failed.emit(str(exc))
