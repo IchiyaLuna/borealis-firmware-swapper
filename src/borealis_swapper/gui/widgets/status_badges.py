@@ -41,8 +41,11 @@ class StatusPill(QLabel):
         if spec is None:
             self.setVisible(False)
             return
-        self.setVisible(True)
         self.set_pill(spec.text, spec.tone)
+        # Never call setVisible(True) while parent() is None: on Windows Qt that spawns a
+        # transient top-level popup window before layout reparenting attaches it.
+        if self.parent() is not None:
+            self.setVisible(True)
 
 
 class SafetyStatusBar(QFrame):

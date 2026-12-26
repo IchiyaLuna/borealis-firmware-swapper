@@ -153,6 +153,66 @@ class TestGuiQtSmoke(unittest.TestCase):
                 win._stop_and_wait_scan()
                 win.close()
 
+    def test_device_cards_update_in_place_without_toplevel_pill_popups(self) -> None:
+        from borealis_swapper.gui.viewmodels import BadgeSpec, DeviceCardModel
+        from borealis_swapper.gui.views.home_view import HomeView
+        from borealis_swapper.gui.widgets.status_badges import StatusPill
+
+        # Constructing an unparented StatusPill and calling set_badge MUST NOT show a top-level window!
+        orphan = StatusPill()
+        orphan.set_badge(BadgeSpec("테스트", "info"))
+        self.assertFalse(orphan.isVisible())
+        orphan.deleteLater()
+
+        home = HomeView()
+        try:
+            home.resize(1040, 720)
+            c1 = DeviceCardModel(
+                device_key="28de:2300:LHR-A", serial="LHR-A", title="HTC VIVE Tracker 3.0",
+                subtitle="S/N LHR-A", category_icon="🎯",
+                firmware_badge=BadgeSpec("Borealis + Aurora 절전 적용", "success"),
+                update_badge=BadgeSpec("최신 (e512bd0)", "success"),
+                radio_badge=BadgeSpec("Doorman 라디오 · 유지됨", "info"),
+                telemetry_text="배터리 88%", selectable=True, selected=True,
+                locked=False, lock_badge_text="", lock_reason="", is_bootloader=False,
+                board_type="vive_tracker_ver3", known_bootloader_board=None,
+            )
+            c2 = DeviceCardModel(
+                device_key="28de:2300:LHR-B", serial="LHR-B", title="Valve Index Controller (왼손)",
+                subtitle="S/N LHR-B", category_icon="🎮",
+                firmware_badge=BadgeSpec("순정 SteamVR 펌웨어", "muted"),
+                update_badge=None,
+                radio_badge=BadgeSpec("순정 라디오 · 유지됨", "muted"),
+                telemetry_text="", selectable=True, selected=False,
+                locked=False, lock_badge_text="", lock_reason="", is_bootloader=False,
+                board_type="index_controller", known_bootloader_board=None,
+            )
+            home.set_devices((c1, c2), ())
+            w1_before = home._card_widgets["28de:2300:LHR-A"]
+            w2_before = home._card_widgets["28de:2300:LHR-B"]
+
+            # Repeated 3s poll with identical cards -> exact same widget instances reused!
+            home.set_devices((c1, c2), ())
+            self.assertIs(home._card_widgets["28de:2300:LHR-A"], w1_before)
+            self.assertIs(home._card_widgets["28de:2300:LHR-B"], w2_before)
+
+            # Switching selected device -> in-place highlight update without recreating cards!
+            from dataclasses import replace
+
+            home.set_devices((replace(c1, selected=False), replace(c2, selected=True)), ())
+            self.assertIs(home._card_widgets["28de:2300:LHR-A"], w1_before)
+            self.assertIs(home._card_widgets["28de:2300:LHR-B"], w2_before)
+            self.assertEqual(w1_before.objectName(), "DeviceCard")
+            self.assertEqual(w2_before.objectName(), "DeviceCardSelected")
+
+            # Verify zero stray visible StatusPill top-level windows exist
+            stray_pills = [
+                w for w in self._app.topLevelWidgets() if isinstance(w, StatusPill) and w.isVisible()
+            ]
+            self.assertEqual(stray_pills, [])
+        finally:
+            home.close()
+
 
 if __name__ == "__main__":
     unittest.main()

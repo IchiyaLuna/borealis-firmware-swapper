@@ -585,6 +585,64 @@ class TestWatchmanParsersAndVerdict(unittest.TestCase):
             cli.get_report(R_VERSION, tries=50, delay_s=5.0)
         self.assertEqual(attempts, 1)
 
+    def test_send_command_returns_early_when_response_settles_and_respects_max_wait(self) -> None:
+        # Fast responder: emits reply on first poll after command -> returns well before wait_s!
+        class _FastConsoleTransport:
+            def __init__(self) -> None:
+                self.pending_chunks: list[bytes] = []
+
+            def set_feature(self, data: bytes) -> None:
+                if data[0] == R_TEXT and b"info" in data:
+                    self.pending_chunks.append(b"S/N: LHR-FAST01\n")
+
+            def get_feature(self, report_id: int) -> bytes:
+                out = bytearray(64)
+                out[0] = report_id
+                if report_id == R_TEXT and self.pending_chunks:
+                    chunk = self.pending_chunks.pop(0)
+                    out[1] = len(chunk)
+                    out[2 : 2 + len(chunk)] = chunk
+                return bytes(out)
+
+            def close(self) -> None:
+                pass
+
+        cli = WatchmanClient(_FastConsoleTransport(), serial="LHR-FAST01")
+        t0 = time.monotonic()
+        reply = cli.send_command("info", wait_s=0.45, poll_interval_s=0.015, settle_s=0.03)
+        elapsed = time.monotonic() - t0
+        self.assertIn("LHR-FAST01", reply)
+        self.assertLess(elapsed, 0.25, f"Expected early adaptive return, took {elapsed:.3f}s")
+
+        # Slow responder: reply only arrives after 4 empty polls -> still captured before max wait_s
+        class _SlowConsoleTransport:
+            def __init__(self) -> None:
+                self.polls_after_cmd = 0
+                self.armed = False
+
+            def set_feature(self, data: bytes) -> None:
+                if data[0] == R_TEXT and b"battery" in data:
+                    self.armed = True
+                    self.polls_after_cmd = 0
+
+            def get_feature(self, report_id: int) -> bytes:
+                out = bytearray(64)
+                out[0] = report_id
+                if report_id == R_TEXT and self.armed:
+                    self.polls_after_cmd += 1
+                    if self.polls_after_cmd == 4:
+                        chunk = b"state of charge: 90 %\n"
+                        out[1] = len(chunk)
+                        out[2 : 2 + len(chunk)] = chunk
+                return bytes(out)
+
+            def close(self) -> None:
+                pass
+
+        cli_slow = WatchmanClient(_SlowConsoleTransport(), serial="LHR-SLOW01")
+        slow_reply = cli_slow.send_command("battery", wait_s=0.35, poll_interval_s=0.015, settle_s=0.03)
+        self.assertIn("90 %", slow_reply)
+
 
 if __name__ == "__main__":
     unittest.main()

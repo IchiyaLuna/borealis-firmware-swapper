@@ -54,7 +54,8 @@ from borealis_swapper.gui.viewmodels import ScannedDeviceEntry, ScanOutcome
 
 
 class DeviceScanWorker(QThread):
-    finished_scan = Signal(object)  # ScanOutcome
+    topology_ready = Signal(object)  # Preliminary ScanOutcome emitted before slow HID inspect
+    finished_scan = Signal(object)  # Final ScanOutcome
 
     def __init__(
         self,
@@ -108,6 +109,124 @@ class DeviceScanWorker(QThread):
                 last_exc = exc
         return None, str(last_exc) if last_exc is not None else None
 
+    def _build_preliminary_entries(
+        self,
+        interlock: InterlockReport,
+    ) -> tuple[list[ScannedDeviceEntry], bool]:
+        """Build fast UI entries immediately after USB enumeration (before uncached HID I/O)."""
+        has_bootloader_coexisting = len(interlock.bootloader_devices) > 0
+        prelim: list[ScannedDeviceEntry] = []
+        needs_hid_inspect = False
+
+        for dev in interlock.watchman_v3_devices:
+            if dev.kind == "watchman_v3_bootloader":
+                known_bt = (
+                    self.store.get_known_device_board(dev.serial)
+                    if is_unique_serial(dev.serial)
+                    else None
+                )
+                multi_bl = len(interlock.bootloader_devices) >= 2
+                prelim.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error=None,
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=(not multi_bl and not interlock.steamvr_running),
+                        lock_reason=(
+                            "Bootloader(28DE:2301) 기기가 2대 이상 연결되어 복구할 1대만 남기고 분리해야 합니다."
+                            if multi_bl
+                            else ""
+                        ),
+                        display_name="Watchman v3 복구 모드 (Bootloader)",
+                        known_bootloader_board=known_bt,
+                    )
+                )
+                continue
+
+            cached = None if self.force_inspect else self.cached_snapshots.get(dev.device_key)
+            if (
+                cached is not None
+                and any(p == cached.usb_path for _, p in dev.interface_paths)
+                and not interlock.steamvr_running
+                and not interlock.process_check_failed
+            ):
+                is_hmd = cached.is_hmd
+                is_unsupported = not cached.identity.is_poc_supported
+                verdict = (
+                    self.store.resolve_installed_status(cached)
+                    if (not is_hmd and not is_unsupported and not has_bootloader_coexisting)
+                    else None
+                )
+                lock_reason = (
+                    "유선 VR 헤드셋(HMD)은 오플래싱 방지를 위해 보호 잠금되어 있습니다. 연결을 유지해도 안전합니다."
+                    if is_hmd
+                    else (
+                        "현재 버전은 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 지원합니다."
+                        if is_unsupported
+                        else (
+                            "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 해당 기기를 복구하거나 분리해야 합니다."
+                            if has_bootloader_coexisting
+                            else ""
+                        )
+                    )
+                )
+                prelim.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=cached,
+                        verdict=verdict,
+                        inspect_error=None,
+                        is_hmd_locked=is_hmd,
+                        is_unsupported_locked=(not is_hmd and is_unsupported),
+                        is_swappable=(not is_hmd and not is_unsupported and not has_bootloader_coexisting),
+                        lock_reason=lock_reason,
+                        display_name=cached.friendly_name,
+                    )
+                )
+                continue
+
+            if not interlock.steamvr_running and not interlock.process_check_failed and dev.has_control_interface:
+                needs_hid_inspect = True
+                prelim.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error=None,
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=False,
+                        lock_reason="기기 펌웨어 및 상태를 확인하는 중입니다...",
+                        display_name=dev.product_string or "Watchman v3 기기",
+                    )
+                )
+            else:
+                prelim.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error=(
+                            None
+                            if (interlock.steamvr_running or interlock.process_check_failed)
+                            else "Windows HID 제어 인터페이스(mi_00) 바인딩 대기 중"
+                        ),
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=False,
+                        lock_reason=(
+                            "SteamVR/경합 VR 프로그램 종료 후 상세 정보를 조회할 수 있습니다."
+                            if (interlock.steamvr_running or interlock.process_check_failed)
+                            else "Windows USB 드라이버 인식 대기 중입니다. 잠시 후 자동 갱신됩니다."
+                        ),
+                        display_name=dev.product_string or "Watchman v3 기기",
+                    )
+                )
+        return prelim, needs_hid_inspect
+
     def run(self) -> None:
         if self._is_cancelled():
             return
@@ -134,6 +253,20 @@ class DeviceScanWorker(QThread):
                     )
                 )
             return
+
+        # Emit preliminary topology immediately when a newly plugged device requires HID inspection
+        # so its card appears on Home in ~100ms instead of waiting for full HID console roundtrips.
+        if not self.force_inspect:
+            prelim_entries, needs_hid_inspect = self._build_preliminary_entries(interlock)
+            if needs_hid_inspect and not self._is_cancelled():
+                self.topology_ready.emit(
+                    ScanOutcome(
+                        interlock=interlock,
+                        device_entries=tuple(prelim_entries),
+                        other_vr_devices=interlock.other_vr_devices,
+                        scanned_at=int(time.time()),
+                    )
+                )
 
         entries: list[ScannedDeviceEntry] = []
         has_bootloader_coexisting = len(interlock.bootloader_devices) > 0

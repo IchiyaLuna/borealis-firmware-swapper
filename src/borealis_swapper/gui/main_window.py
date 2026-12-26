@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -125,6 +126,8 @@ class MainWindow(QMainWindow):
         self._restarting_for_update = False
         self._scan_in_flight_force = False
         self._pending_force_scan = False
+        self._pending_poll_scan = False
+        self._fast_pnp_retry_budget = 0
 
         self._scan_worker: DeviceScanWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
@@ -147,7 +150,13 @@ class MainWindow(QMainWindow):
         self._refresh_advanced_build_cards()
         self._render_home()
 
-        # Poll USB topology every 3s while idle (reusing cached device snapshots)
+        # Fast debounced scan triggered by Windows WM_DEVICECHANGE USB hotplug events
+        self._hotplug_debounce = QTimer(self)
+        self._hotplug_debounce.setSingleShot(True)
+        self._hotplug_debounce.setInterval(300)
+        self._hotplug_debounce.timeout.connect(self._on_hotplug_debounce)
+
+        # Backup USB/process poll every 3s while idle (reusing cached device snapshots)
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)
         self._poll_timer.timeout.connect(lambda: self.trigger_scan(force_inspect=False))
@@ -321,6 +330,7 @@ class MainWindow(QMainWindow):
         self.busy = busy
         if busy:
             self._poll_timer.stop()
+            self._hotplug_debounce.stop()
         else:
             self._poll_timer.start()
 
@@ -344,6 +354,7 @@ class MainWindow(QMainWindow):
     def _stop_and_wait_scan(self) -> None:
         """Cooperatively cancel any in-flight DeviceScanWorker and verify all HID handles are closed."""
         self._poll_timer.stop()
+        self._hotplug_debounce.stop()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.cancel()
             QApplication.processEvents()
@@ -416,6 +427,34 @@ class MainWindow(QMainWindow):
             None,
         )
 
+    def nativeEvent(self, eventType: object, message: object) -> tuple[bool, int]:
+        """Listen for Windows WM_DEVICECHANGE so USB plug-in triggers a scan within ~300ms."""
+        if sys.platform.startswith("win") and not getattr(self, "busy", True):
+            try:
+                is_win_msg = (
+                    eventType == b"windows_generic_MSG"
+                    or eventType == "windows_generic_MSG"
+                    or (hasattr(eventType, "data") and eventType.data() == b"windows_generic_MSG")
+                )
+                timer = getattr(self, "_hotplug_debounce", None)
+                if is_win_msg and message is not None and timer is not None:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    msg = wintypes.MSG.from_address(int(message))
+                    # WM_DEVICECHANGE (0x0219): DBT_DEVNODES_CHANGED / ARRIVAL / REMOVECOMPLETE
+                    if msg.message == 0x0219 and msg.wParam in (0x0007, 0x8000, 0x8004):
+                        self._fast_pnp_retry_budget = 4
+                        timer.start(300)
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def _on_hotplug_debounce(self) -> None:
+        if self.busy:
+            return
+        self.trigger_scan(force_inspect=False)
+
     def _on_device_selected(self, device_key: str) -> None:
         if self.busy:
             return
@@ -425,17 +464,25 @@ class MainWindow(QMainWindow):
             if entry.is_bootloader and entry.known_bootloader_board:
                 self._bootloader_board_choice = entry.known_bootloader_board
             if entry.detected_board_type:
-                self.advanced_view.set_selected_board_type(entry.detected_board_type)
-                self._refresh_advanced_stock_labels()
+                self._sync_advanced_board_combo(entry.detected_board_type)
         self._render_home()
 
     def _on_bootloader_board_changed(self, board_type: str) -> None:
         if self.busy:
             return
         self._bootloader_board_choice = board_type
-        self.advanced_view.set_selected_board_type(board_type)
-        self._refresh_advanced_stock_labels()
+        self._sync_advanced_board_combo(board_type)
         self._render_home()
+
+    def _sync_advanced_board_combo(self, board_type: str) -> None:
+        """Sync AdvancedView board combo without triggering a duplicate `_render_home()` pass."""
+        combo = self.advanced_view.combo_board
+        was_blocked = combo.blockSignals(True)
+        try:
+            self.advanced_view.set_selected_board_type(board_type)
+        finally:
+            combo.blockSignals(was_blocked)
+        self._refresh_advanced_stock_labels(render_home=False)
 
     def _render_home(self) -> None:
         banner = build_safety_banner_model(self.last_scan)
@@ -471,12 +518,15 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         if self._scan_worker is not None and self._scan_worker.isRunning():
-            # Never drop an explicit forced refresh if a cached poll scan is currently in flight
+            # Never drop a forced refresh or hotplug re-scan if another scan is already in flight
             if force_inspect and not self._scan_in_flight_force:
                 self._pending_force_scan = True
+            elif not force_inspect:
+                self._pending_poll_scan = True
             return
         self._scan_in_flight_force = force_inspect
         self._pending_force_scan = False
+        self._pending_poll_scan = False
         if force_inspect:
             self.btn_refresh.setText("스캔 중...")
         cache = {} if force_inspect else dict(self._cached_snapshots)
@@ -485,14 +535,22 @@ class MainWindow(QMainWindow):
             force_inspect=force_inspect,
             cached_snapshots=cache,
         )
+        self._scan_worker.topology_ready.connect(self._on_scan_topology_ready)
         self._scan_worker.finished_scan.connect(self._on_scan_finished)
         self._scan_worker.start()
+
+    def _on_scan_topology_ready(self, prelim: ScanOutcome) -> None:
+        if self.busy:
+            return
+        self.last_scan = prelim
+        self._render_home()
 
     def _on_scan_finished(self, outcome: ScanOutcome) -> None:
         self._scan_in_flight_force = False
         self.btn_refresh.setText("새로고침")
         if self.busy:
             self._pending_force_scan = False
+            self._pending_poll_scan = False
             return
         self.last_scan = outcome
         self._cached_snapshots = {
@@ -509,12 +567,29 @@ class MainWindow(QMainWindow):
             if entry.is_bootloader and entry.known_bootloader_board:
                 self._bootloader_board_choice = entry.known_bootloader_board
             if entry.detected_board_type:
-                self.advanced_view.set_selected_board_type(entry.detected_board_type)
-                self._refresh_advanced_stock_labels()
+                self._sync_advanced_board_combo(entry.detected_board_type)
         self._render_home()
+
+        # If a newly plugged device is still binding mi_00 or failed its very first HID probe,
+        # retry quickly (700ms) instead of waiting a full 3s polling interval.
+        needs_pnp_retry = any(
+            e.usb_device.kind == "watchman_v3_app"
+            and (not e.usb_device.has_control_interface or e.inspect_error is not None)
+            for e in outcome.device_entries
+        )
+        if needs_pnp_retry and not outcome.interlock.steamvr_running and self._fast_pnp_retry_budget > 0:
+            self._fast_pnp_retry_budget -= 1
+            self._hotplug_debounce.start(700)
+        elif not needs_pnp_retry:
+            self._fast_pnp_retry_budget = 0
+
         if self._pending_force_scan:
             self._pending_force_scan = False
+            self._pending_poll_scan = False
             self.trigger_scan(force_inspect=True)
+        elif self._pending_poll_scan:
+            self._pending_poll_scan = False
+            self.trigger_scan(force_inspect=False)
 
     # ------------------------------------------------------------------ SteamVR & Stock
     def _refresh_steamvr_and_stock(self) -> None:
@@ -539,14 +614,15 @@ class MainWindow(QMainWindow):
                 )
         self._refresh_advanced_stock_labels()
 
-    def _refresh_advanced_stock_labels(self) -> None:
+    def _refresh_advanced_stock_labels(self, *, render_home: bool = True) -> None:
         self.advanced_view.update_steamvr_and_stock(
             steamvr=self.steamvr,
             stock_cache=self.stock_cache,
             store=self.store,
             stock_cache_dir=self.paths.stock_cache_dir,
         )
-        self._render_home()
+        if render_home:
+            self._render_home()
 
     def _refresh_advanced_build_cards(self) -> None:
         self.advanced_view.update_build_cards(store=self.store, upstream=self.upstream_status)

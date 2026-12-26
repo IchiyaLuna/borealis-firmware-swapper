@@ -470,6 +470,8 @@ def _firmware_and_update_badges(
     if entry.snapshot is None or entry.verdict is None:
         if entry.inspect_error:
             return BadgeSpec("상태 확인 재시도 필요", "warn"), None
+        if entry.lock_reason and "확인하는 중" in entry.lock_reason:
+            return BadgeSpec("연결됨 · 상태 확인 중...", "info"), None
         return BadgeSpec("상태 확인 대기 중", "muted"), None
 
     v = entry.verdict
@@ -556,7 +558,7 @@ def build_device_card_models(
         elif entry.is_unsupported_locked:
             lock_badge = "미지원 · 보호 잠금"
         elif locked and entry.lock_reason:
-            lock_badge = "일시 잠금"
+            lock_badge = "확인 중..." if "확인하는 중" in entry.lock_reason else "일시 잠금"
 
         serial_disp = entry.serial if entry.serial and entry.serial != "?" else "시리얼 미표기"
         subtitle = (

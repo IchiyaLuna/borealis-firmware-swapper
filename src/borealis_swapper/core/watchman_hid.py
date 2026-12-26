@@ -697,14 +697,51 @@ class WatchmanClient:
             chunks.extend(b[at : at + n])
         return chunks.decode("latin1").replace("\r", "")
 
-    def send_command(self, line: str, wait_s: float = 0.45) -> str:
+    def send_command(
+        self,
+        line: str,
+        wait_s: float = 0.45,
+        *,
+        poll_interval_s: float = 0.025,
+        settle_s: float = 0.055,
+    ) -> str:
+        """Send a Watchman console command and return as soon as response output settles.
+
+        Instead of unconditionally sleeping the full `wait_s` (350-450ms) per command,
+        polls in short increments and returns once data has arrived and stayed quiet for
+        `settle_s`, cutting typical 4-command inspection wait from ~1.5s down to ~0.35s
+        while still honoring `wait_s` as the upper bound for slower replies.
+        """
         self.read_text(from_oldest=False)
         encoded = (line + "\r").encode("latin1")
         for i in range(0, len(encoded), 61):
             part = encoded[i : i + 61]
             self.set_report(bytes([R_TEXT, 0, len(part)]) + part)
-        self._sleep_cancelable(wait_s)
-        return self.read_text(from_oldest=False)
+
+        if wait_s <= 0:
+            return self.read_text(from_oldest=False)
+
+        step_s = max(0.01, min(poll_interval_s, wait_s))
+        collected: list[str] = []
+        elapsed = 0.0
+        quiet = 0.0
+        while elapsed < wait_s:
+            sleep_for = min(step_s, wait_s - elapsed)
+            self._sleep_cancelable(sleep_for)
+            elapsed += sleep_for
+            chunk = self.read_text(from_oldest=False)
+            if chunk:
+                collected.append(chunk)
+                quiet = 0.0
+            elif collected:
+                quiet += sleep_for
+                if quiet >= settle_s:
+                    break
+        if not collected:
+            tail = self.read_text(from_oldest=False)
+            if tail:
+                collected.append(tail)
+        return "".join(collected)
 
     def restart(self, bootloader: bool = False, *, report_size: int | None = None) -> None:
         # Single-shot: a reboot command disconnects USB immediately, so retrying 80x on a dead

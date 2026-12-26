@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
@@ -46,6 +48,7 @@ class HomeView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._card_models: tuple[DeviceCardModel, ...] = ()
+        self._card_widgets: dict[str, DeviceCardWidget] = {}
         self._grid_cols = 2
 
         root = QVBoxLayout(self)
@@ -221,10 +224,23 @@ class HomeView(QWidget):
 
         root.addWidget(self.action_dock)
 
-    def _compute_grid_cols(self) -> int:
-        if len(self._card_models) <= 1:
+    def _compute_grid_cols(self, cards: tuple[DeviceCardModel, ...] | None = None) -> int:
+        items = self._card_models if cards is None else cards
+        if len(items) <= 1:
             return 1
         return 2 if self.width() >= 780 else 1
+
+    @staticmethod
+    def _only_selection_changed(
+        old_cards: tuple[DeviceCardModel, ...],
+        new_cards: tuple[DeviceCardModel, ...],
+    ) -> bool:
+        if len(old_cards) != len(new_cards):
+            return False
+        for a, b in zip(old_cards, new_cards):
+            if replace(a, selected=False) != replace(b, selected=False):
+                return False
+        return True
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -241,8 +257,29 @@ class HomeView(QWidget):
         cards: tuple[DeviceCardModel, ...],
         other_vr_items: tuple[OtherVrDeviceItem, ...],
     ) -> None:
+        self.other_vr_section.set_items(other_vr_items)
+        new_cols = self._compute_grid_cols(cards)
+
+        # Fast path 1: nothing changed at all (common on 3s background poll) -> zero widget churn!
+        if cards == self._card_models and new_cols == self._grid_cols and (
+            len(cards) == len(self._card_widgets)
+        ):
+            return
+
+        # Fast path 2: only selection state toggled -> update card highlights in-place!
+        if (
+            new_cols == self._grid_cols
+            and len(cards) == len(self._card_widgets)
+            and self._only_selection_changed(self._card_models, cards)
+            and all(c.device_key in self._card_widgets for c in cards)
+        ):
+            self._card_models = cards
+            for c in cards:
+                self._card_widgets[c.device_key].set_selected(c.selected)
+            return
+
         self._card_models = cards
-        self._grid_cols = self._compute_grid_cols()
+        self._grid_cols = new_cols
         self.pill_dev_count.set_pill(
             f"{len(cards)}대",
             "info" if len(cards) > 0 else "muted",
@@ -250,19 +287,22 @@ class HomeView(QWidget):
         self.empty_card.setVisible(len(cards) == 0)
         self.cards_grid_widget.setVisible(len(cards) > 0)
         self._rebuild_cards_grid()
-        self.other_vr_section.set_items(other_vr_items)
 
     def _rebuild_cards_grid(self) -> None:
+        self._card_widgets.clear()
         while self.cards_grid.count():
             child = self.cards_grid.takeAt(0)
             w = child.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
         cols = max(1, self._grid_cols)
         for idx, card_model in enumerate(self._card_models):
-            widget = DeviceCardWidget(card_model)
+            widget = DeviceCardWidget(card_model, parent=self.cards_grid_widget)
             widget.clicked.connect(self.device_selected.emit)
+            self._card_widgets[card_model.device_key] = widget
             self.cards_grid.addWidget(widget, idx // cols, idx % cols)
         for c in range(cols):
             self.cards_grid.setColumnStretch(c, 1)
