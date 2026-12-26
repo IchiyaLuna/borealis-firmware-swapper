@@ -34,8 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from borealis_swapper.config import AppPaths
-from borealis_swapper.core.device_db import ALL_PROFILES, BoardProfile
+from borealis_swapper.config import VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256, AppPaths
+from borealis_swapper.core.device_db import ALL_PROFILES, BoardProfile, format_fpga_version
 from borealis_swapper.core.fw_format import (
     TARGET_APPLICATION,
     TARGET_ICE40,
@@ -90,7 +90,7 @@ class SwapError(RuntimeError):
 @dataclass(frozen=True)
 class SwapPlan:
     target_mode: str  # "borealis" | "stock"
-    board_type: str  # "vive_tracker_ver3" | "index_controller"
+    board_type: str  # "vive_tracker_ver3" | "vive_tracker" | "index_controller"
     ice40_fw_path: Path
     app_fw_path: Path
     commit_sha: str | None = None
@@ -714,11 +714,23 @@ class SwapEngine:
                 raise SwapError(
                     "Borealis 적용 모드인데 선택된 Application 파일에서 Borealis 시그니처가 확인되지 않습니다."
                 )
-            if ice_info.aurora_design < profile.required_sleep_design:
-                raise SwapError(
-                    f"Borealis 절전을 위해 Aurora design v{profile.required_sleep_design} 이상이 필요하지만 "
-                    f"선택된 FPGA는 v{ice_info.aurora_design}입니다."
-                )
+            if profile.required_sleep_design > 0:
+                if ice_info.aurora_design < profile.required_sleep_design:
+                    raise SwapError(
+                        f"Borealis 절전을 위해 Aurora design v{profile.required_sleep_design} 이상이 필요하지만 "
+                        f"선택된 FPGA는 v{ice_info.aurora_design}입니다."
+                    )
+            else:
+                if ice_info.aurora_design != 0 or ice_info.is_aurora:
+                    raise SwapError(
+                        f"{profile.display_name}(TS4231)은 미패치 순정 Valve CB132 v2.26 FPGA가 필요합니다. "
+                        f"BRLS 패치된 Aurora FPGA(design v{ice_info.aurora_design})를 적용하면 절전이 꺼지므로 차단했습니다."
+                    )
+                if ice_info.file_sha256.lower() == VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256:
+                    raise SwapError(
+                        f"선택된 FPGA({plan.ice40_fw_path.name})는 구버전 v2.19(0x0213)로 TS4231 절전을 지원하지 않습니다. "
+                        "Borealis 절전 적용에는 Valve CB132 v2.26(aurora-vive2.fw)이 필요합니다."
+                    )
         else:
             if app_info.is_borealis_app:
                 raise SwapError(
@@ -1197,13 +1209,18 @@ class SwapEngine:
                     f"(expected=0x{app_info.raw_crc32:08X}, on-flash=0x{mid_snap.app_region.crc32:08X}). "
                     "Aurora iCE40 플래싱을 중단합니다."
                 )
+            fpga_stage_label = (
+                "Valve CB132 v2.26 iCE40 FPGA"
+                if profile.requires_unpatched_fpga_for_sleep
+                else "Aurora iCE40 FPGA"
+            )
             log(
                 f"Borealis 선행 부팅 · HWID · CRC-32 일치 확인 완료 ({mid_snap.identity.label}, S/N {serial}). "
-                "이제 안전하게 Aurora iCE40 FPGA를 적용합니다."
+                f"이제 안전하게 {fpga_stage_label}를 적용합니다."
             )
 
-            # STAGE B: Flash Aurora iCE40 FPGA ONLY AFTER hardware HWID is confirmed!
-            emit(4, f"Aurora iCE40 FPGA 플래싱 ({plan.ice40_fw_path.name})")
+            # STAGE B: Flash sleep-capable iCE40 FPGA ONLY AFTER hardware HWID is confirmed!
+            emit(4, f"{fpga_stage_label} 플래싱 ({plan.ice40_fw_path.name})")
             _bl_rep_b, final_baseline = self._enter_bootloader(
                 after_app_dev,
                 after_app_rep,
@@ -1221,7 +1238,7 @@ class SwapEngine:
                 ],
                 log,
                 final_baseline,
-                "Aurora iCE40 FPGA 플래싱",
+                f"{fpga_stage_label} 플래싱",
                 lwu_progress_cb=lwu_progress_cb,
             )
         else:
@@ -1362,15 +1379,39 @@ class SwapEngine:
             warnings.append("flash_info에서 application CRC-32를 읽지 못했습니다.")
 
         if want_borealis:
-            if post_snap.aurora_design_log and post_snap.aurora_design_log >= profile.required_sleep_design:
-                log(f"Aurora FPGA 부트 로그 확인: Borealis design v{post_snap.aurora_design_log}")
-            elif post_snap.beam_status and post_snap.beam_status.fpga_can_sleep:
-                log("Aurora FPGA TS4631 슬립 활성 확인 완료.")
+            if profile.required_sleep_design > 0:
+                if post_snap.aurora_design_log and post_snap.aurora_design_log >= profile.required_sleep_design:
+                    log(f"Aurora FPGA 부트 로그 확인: Borealis design v{post_snap.aurora_design_log}")
+                elif post_snap.beam_status and post_snap.beam_status.fpga_can_sleep:
+                    log("Aurora FPGA TS4631 슬립 활성 확인 완료.")
+                else:
+                    warnings.append(
+                        "Borealis는 부팅되었으나 Aurora FPGA 슬립 활성화 로그를 즉시 확인하지 못했습니다. "
+                        "재스캔 후 `schedule beams` 상태를 확인하세요."
+                    )
             else:
-                warnings.append(
-                    "Borealis는 부팅되었으나 Aurora FPGA 슬립 활성화 로그를 즉시 확인하지 못했습니다. "
-                    "재스캔 후 `schedule beams` 상태를 확인하세요."
-                )
+                live_fpga_ver = post_snap.console_info.fpga_version or post_snap.version_report.fpga_version
+                ver_txt = format_fpga_version(live_fpga_ver)
+                has_brls_patch = bool(post_snap.aurora_design_log and post_snap.aurora_design_log > 0)
+                if has_brls_patch:
+                    warnings.append(
+                        f"주의: {profile.display_name}에 BRLS 패치 FPGA(design v{post_snap.aurora_design_log})가 감지되었습니다. "
+                        "TS4231 절전을 위해서는 미패치 순정 Valve CB132 v2.26(aurora-vive2.fw)이 필요합니다."
+                    )
+                elif (
+                    live_fpga_ver >= profile.min_sleep_fpga_version
+                    and (post_snap.beam_status is None or post_snap.beam_status.fpga_can_sleep)
+                ):
+                    log(
+                        f"순정 Valve CB132 FPGA {ver_txt} (0x{live_fpga_ver:04X}) · TS4231 절전 활성 확인 완료."
+                    )
+                elif post_snap.beam_status and post_snap.beam_status.fpga_can_sleep:
+                    log("순정 Valve CB132 FPGA TS4231 절전 활성 확인 완료.")
+                else:
+                    warnings.append(
+                        f"Borealis는 부팅되었으나 TS4231 절전 FPGA 조건(미패치 >= {format_fpga_version(profile.min_sleep_fpga_version)}, "
+                        f"현재 {ver_txt})을 확인하지 못했습니다. 재스캔 후 `schedule beams` 상태를 확인하세요."
+                    )
 
         post_radio = post_snap.radio_status
         if pre_radio is not None and pre_radio.version is not None and post_radio.version == pre_radio.version:
@@ -1378,6 +1419,11 @@ class SwapEngine:
         elif post_radio.version is not None:
             log(f"라디오 펌웨어 확인: {post_radio.label}")
 
+        ice40_kind = (
+            "valve_sleep"
+            if (plan.target_mode == "borealis" and profile.required_sleep_design == 0)
+            else ("aurora" if plan.target_mode == "borealis" else "stock")
+        )
         self.store.record_device_swap(
             serial=serial,
             board_type=profile.board_type,
@@ -1390,6 +1436,7 @@ class SwapEngine:
             aurora_tag=plan.aurora_tag,
             radio_version=post_snap.effective_radio_version,
             radio_kind=post_radio.kind,
+            ice40_kind=ice40_kind,
         )
 
         verdict = self.store.resolve_installed_status(post_snap)

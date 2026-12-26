@@ -49,6 +49,7 @@ from borealis_swapper.core.steamvr_locator import (
     StockFirmwareSelection,
     detect_steamvr,
     discover_stock_firmware,
+    resolve_steamvr_dir_selection,
 )
 from borealis_swapper.core.swap_engine import (
     SwapPlan,
@@ -257,6 +258,7 @@ class MainWindow(QMainWindow):
         self.home_view.prepare_borealis_requested.connect(lambda: self._start_sync_and_build(force_rebuild=False))
         self.home_view.prepare_stock_requested.connect(self._prepare_selected_stock_only)
         self.home_view.pick_steamvr_requested.connect(self._pick_steamvr_dir)
+        self.home_view.open_stock_settings_requested.connect(self._open_advanced_for_selected_stock)
 
         # Wire FocusProgressView signals
         self.progress_view.done_requested.connect(self._return_to_home_from_focus)
@@ -324,6 +326,20 @@ class MainWindow(QMainWindow):
         self._switch_tab(_PAGE_ADVANCED)
         self._render_home()
         self.trigger_scan(force_inspect=True)
+
+    def _open_advanced_for_selected_stock(self) -> None:
+        if self.busy:
+            return
+        entry = self._selected_entry()
+        bt = (
+            entry.detected_board_type
+            if (entry is not None and entry.detected_board_type)
+            else self._bootloader_board_choice
+        )
+        if bt in ALL_PROFILES:
+            self._sync_advanced_board_combo(bt)
+        self._switch_tab(_PAGE_ADVANCED)
+        self._refresh_advanced_stock_labels(render_home=False)
 
     # ------------------------------------------------------------------ Busy & Window Safety Lock
     def _set_busy(self, busy: bool, *, lock_reason: str = "") -> None:
@@ -597,10 +613,15 @@ class MainWindow(QMainWindow):
         self.steamvr = detect_steamvr(saved or None)
         for profile in POC_PROFILES:
             ov_app, ov_ice = self.store.get_stock_override(profile.board_type)
+            extra = (
+                (self.paths.stock_cache_dir, self.paths.aurora_dir)
+                if profile.board_type == "vive_tracker"
+                else (self.paths.stock_cache_dir,)
+            )
             sel = discover_stock_firmware(
                 board_type=profile.board_type,
                 steamvr_dir=self.steamvr.steamvr_dir if self.steamvr else None,
-                extra_dirs=(self.paths.stock_cache_dir,),
+                extra_dirs=extra,
                 override_app_fw=ov_app or None,
                 override_ice40_fw=ov_ice or None,
             )
@@ -634,9 +655,23 @@ class MainWindow(QMainWindow):
         chosen = QFileDialog.getExistingDirectory(self, "SteamVR 설치 폴더 선택")
         if not chosen:
             return
-        self.store.set_steamvr_dir(chosen)
+        resolved = resolve_steamvr_dir_selection(chosen)
+        if resolved is None or resolved.lwu_exe is None:
+            QMessageBox.warning(
+                self,
+                "SteamVR 폴더 확인 실패",
+                "선택한 폴더에서 `lighthouse_watchman_update.exe`를 찾지 못했습니다.\n\n"
+                "SteamVR 설치 폴더(예: `D:\\SteamLibrary\\steamapps\\common\\SteamVR`) "
+                "또는 해당 Steam 라이브러리 폴더를 선택해 주세요.",
+            )
+            return
+        final_dir = str(resolved.steamvr_dir)
+        self.store.set_steamvr_dir(final_dir)
         self._refresh_steamvr_and_stock()
-        self.append_log(f"SteamVR 폴더 설정: {chosen}")
+        if Path(chosen).resolve() != resolved.steamvr_dir:
+            self.append_log(f"SteamVR 폴더 자동 보정 및 설정: {chosen} → {final_dir}")
+        else:
+            self.append_log(f"SteamVR 폴더 설정: {final_dir}")
 
     def _pick_stock_fw(self, board_type: str, target: int) -> None:
         if self.busy or self._in_modal_action:
@@ -955,6 +990,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         if not chained_from_swap and (self.busy or self._in_modal_action):
             return
+        all_boards_label = " · ".join(p.display_name for p in POC_PROFILES)
         if not chained_from_swap:
             self._stop_and_wait_scan()
             self._set_busy(True, lock_reason="펌웨어 준비 중")
@@ -963,7 +999,7 @@ class MainWindow(QMainWindow):
             self.progress_view.apply_state(
                 make_preparing_focus_state(
                     headline="Borealis + Aurora 최신 펌웨어 준비 중",
-                    target_summary="Vive Tracker 3.0 & Valve Index Controller용 네이티브 빌드 및 Aurora 검증",
+                    target_summary=f"{all_boards_label}용 네이티브 빌드 및 FPGA 검증",
                     will_chain_swap=False,
                 )
             )
@@ -1008,6 +1044,7 @@ class MainWindow(QMainWindow):
             self._launch_swap_worker(req)
             return
 
+        all_boards_label = " · ".join(p.display_name for p in POC_PROFILES)
         self.progress_view.apply_state(
             make_done_focus_state(
                 headline="Borealis + Aurora 펌웨어 준비 완료",
@@ -1015,7 +1052,7 @@ class MainWindow(QMainWindow):
                     f"커밋 {outcome.source.commit.short_sha} 및 Aurora {outcome.aurora.tag_name} 검증을 마쳤습니다. "
                     "이제 홈 화면에서 원하는 기기에 바로 적용할 수 있습니다."
                 ),
-                target_summary="Vive Tracker 3.0 · Valve Index Controller 준비 완료",
+                target_summary=f"{all_boards_label} 준비 완료",
                 can_flash_another=False,
             )
         )
@@ -1126,12 +1163,20 @@ class MainWindow(QMainWindow):
         if target_mode == "borealis":
             b = self.store.latest_build(bt)
             aur = self.store.get_aurora_info()
-            fw_summary = (
-                f"Borealis ({b['short_sha']}) + Aurora ({aur.get('tag_name', '')})"
-                if (b and not will_auto_prepare)
-                else "최신 Nyabsi/Borealis + Aurora FPGA (자동 빌드 후 적용)"
-            )
-            prep_desc = "GitHub에서 최신 Borealis 소스와 Aurora FPGA를 내려받아 네이티브 빌드한 뒤 바로 플래싱합니다."
+            if profile.requires_unpatched_fpga_for_sleep:
+                fw_summary = (
+                    f"Borealis ({b['short_sha']}) + Valve CB132 v2.26 FPGA (TS4231 절전)"
+                    if (b and not will_auto_prepare)
+                    else "최신 Nyabsi/Borealis + Valve CB132 v2.26 FPGA (자동 빌드 후 적용)"
+                )
+                prep_desc = "GitHub에서 최신 Borealis 소스와 Valve CB132 v2.26 FPGA를 검증·빌드한 뒤 바로 플래싱합니다."
+            else:
+                fw_summary = (
+                    f"Borealis ({b['short_sha']}) + Aurora ({aur.get('tag_name', '')})"
+                    if (b and not will_auto_prepare)
+                    else "최신 Nyabsi/Borealis + Aurora FPGA (자동 빌드 후 적용)"
+                )
+                prep_desc = "GitHub에서 최신 Borealis 소스와 Aurora FPGA를 내려받아 네이티브 빌드한 뒤 바로 플래싱합니다."
         else:
             sel = self.stock_cache.get(bt)
             fw_summary = (
@@ -1236,7 +1281,12 @@ class MainWindow(QMainWindow):
             ice_fw = Path(str(aur_file["path"]))
             commit_sha = str(b.get("commit_sha") or "") or None
             aurora_tag = str(aur.get("tag_name") or "") or None
-            headline = f"{profile_name}에 Borealis + Aurora 적용 중"
+            prof = ALL_PROFILES.get(bt)
+            headline = (
+                f"{profile_name}에 Borealis + Valve CB132 v2.26 적용 중"
+                if (prof is not None and prof.requires_unpatched_fpga_for_sleep)
+                else f"{profile_name}에 Borealis + Aurora 적용 중"
+            )
         else:
             sel = self.stock_cache.get(bt)
             if not sel or not sel.is_complete or not sel.app_fw or not sel.ice40_fw:

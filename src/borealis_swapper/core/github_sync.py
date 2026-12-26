@@ -27,6 +27,7 @@ from borealis_swapper.config import (
     BOREALIS_REPO,
     BOREALIS_REPO_URL,
     STOCK_DUMP_SPECS,
+    VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256,
     StockDumpFileSpec,
 )
 from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
@@ -112,7 +113,7 @@ class AuroraSyncResult:
     asset_name: str
     asset_sha256: str
     extracted_dir: Path
-    fpga_files: dict[str, FirmwareInfo]  # keyed by board_type ("vive_tracker_ver3", "index_controller")
+    fpga_files: dict[str, FirmwareInfo]  # keyed by board_type ("vive_tracker_ver3", "vive_tracker", "index_controller")
 
 
 @dataclass(frozen=True)
@@ -661,29 +662,54 @@ def sync_aurora_fpga(
             out_path = target_dir / leaf
             out_path.write_bytes(zf.read(member))
 
-    # Validate PoC board Aurora bitstreams strictly
+    # Validate supported board FPGA bitstreams strictly
     fpga_files: dict[str, FirmwareInfo] = {}
     for profile in POC_PROFILES:
-        fw_path = target_dir / profile.aurora_filename
-        if not fw_path.is_file():
+        fw_path: Path | None = None
+        for cand_name in profile.aurora_archive_candidates:
+            cand = target_dir / cand_name
+            if cand.is_file():
+                fw_path = cand
+                break
+        if fw_path is None:
             raise SyncError(f"Aurora 아카이브에 필수 파일 누락: {profile.aurora_filename}")
+        # Normalize extensionless members (e.g. `aurora-vive2` -> `aurora-vive2.fw`) for clean cache/UI handling
+        norm_name = profile.aurora_cache_filename
+        if norm_name and fw_path.name != norm_name:
+            norm_path = target_dir / norm_name
+            tmp_norm = norm_path.with_suffix(norm_path.suffix + ".tmp")
+            tmp_norm.write_bytes(fw_path.read_bytes())
+            tmp_norm.replace(norm_path)
+            fw_path = norm_path
         info = inspect_fw_file(fw_path)
         if not info.is_valid or len(info.footers) != 1:
             raise SyncError(
-                f"{profile.aurora_filename} 무결성 검사 실패: {', '.join(info.validation_errors) or '비정상 푸터 구조'}"
+                f"{fw_path.name} 무결성 검사 실패: {', '.join(info.validation_errors) or '비정상 푸터 구조'}"
             )
         if info.target != TARGET_ICE40:
-            raise SyncError(f"{profile.aurora_filename}은 iCE40 타겟이 아닙니다 ({info.target_name}).")
-        if info.aurora_design < profile.required_sleep_design:
+            raise SyncError(f"{fw_path.name}은 iCE40 타겟이 아닙니다 ({info.target_name}).")
+        if info.ice40_header is None or info.ice40_header.part != profile.expected_fpga_part:
+            got = info.ice40_header.part if info.ice40_header else "unknown"
             raise SyncError(
-                f"{profile.aurora_filename} design 버전({info.aurora_design})이 "
-                f"필요 버전({profile.required_sleep_design})보다 낮습니다."
+                f"{fw_path.name} FPGA 패키지 불일치: "
+                f"expected {profile.expected_fpga_part}, got {got}"
             )
-        if info.ice40_header and info.ice40_header.part != profile.expected_fpga_part:
-            raise SyncError(
-                f"{profile.aurora_filename} FPGA 패키지 불일치: "
-                f"expected {profile.expected_fpga_part}, got {info.ice40_header.part}"
-            )
+        if profile.required_sleep_design > 0:
+            if info.aurora_design < profile.required_sleep_design:
+                raise SyncError(
+                    f"{fw_path.name} design 버전({info.aurora_design})이 "
+                    f"필요 버전({profile.required_sleep_design})보다 낮습니다."
+                )
+        else:
+            if info.aurora_design != 0 or info.is_aurora:
+                raise SyncError(
+                    f"{fw_path.name}은 BRLS 패치 FPGA(design v{info.aurora_design})입니다. "
+                    f"{profile.display_name}(TS4231)에는 미패치 순정 Valve CB132 v2.26 FPGA가 필요합니다."
+                )
+            if info.file_sha256.lower() == VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256:
+                raise SyncError(
+                    f"{fw_path.name}은 TS4231 절전을 지원하지 않는 구버전 FPGA(v2.19)입니다."
+                )
         fpga_files[profile.board_type] = info
 
     return AuroraSyncResult(
@@ -765,6 +791,12 @@ def sync_stock_firmware_dump(
     """Download and double-verify pinned stock App + iCE40 `.fw` dumps from Nyabsi/lighthouse_flash_dumps."""
     spec = STOCK_DUMP_SPECS.get(board_type)
     if spec is None:
+        prof = ALL_PROFILES.get(board_type)
+        if prof is not None and prof.poc_supported and not prof.has_remote_stock_dump:
+            raise SyncError(
+                f"{prof.display_name} 순정 펌웨어는 원격 덤프가 제공되지 않습니다. "
+                "로컬 SteamVR 설치 폴더에서 자동 탐색되거나 고급 탭에서 수동으로 .fw 파일을 지정해 주세요."
+            )
         raise SyncError(f"지원되는 순정 펌웨어 덤프 목록에 없는 보드입니다: {board_type}")
 
     cache_root = stock_cache_dir.resolve()

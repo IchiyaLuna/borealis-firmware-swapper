@@ -36,6 +36,18 @@ STOCK_DUMPS_OWNER = "Nyabsi"
 STOCK_DUMPS_REPO = "lighthouse_flash_dumps"
 STOCK_DUMPS_COMMIT = "2a6d84244fe3180b83c940f23b012f8448e40cbc"
 
+# Verified Valve CB132 iCE40 bitstreams for HTC VIVE Tracker 2.0 (2018 / TS4231):
+# - v2.26 (0x021A = 538 >= 0x0218): unpatched Valve CB132 that enables TS4231 sleep in Borealis;
+#   byte-for-byte identical to `aurora-vive2` (Aurora v0.0.1-fpga) and `vive_tracker_ver3_fpga.fw`.
+# - v2.19 (0x0213 = 531 < 0x0218): factory SteamVR bundle FPGA (`watchmanv3_fpga_20180123_v2_19.fw`),
+#   valid for authentic Stock rollback but cannot sleep TS4231 sensors under Borealis.
+VIVE_TRACKER_2_SLEEP_FPGA_SHA256 = (
+    "9f8286a83831f2a1de6de642dc25171fac2c6829754fe695ed0d357e38d0ced1"
+)
+VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256 = (
+    "ed242b35375fc5f88ddf0e25dd13c24834d3224639ba4a704c7a43cccef5cba2"
+)
+
 
 @dataclass(frozen=True)
 class StockDumpFileSpec:

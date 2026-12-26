@@ -23,6 +23,7 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import tempfile
@@ -31,6 +32,7 @@ import unittest
 import zipfile
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from borealis_swapper.config import AppPaths, resource_path
 from borealis_swapper.core.fw_format import (
@@ -888,6 +890,109 @@ class TestAdversarialFailsafes(unittest.TestCase):
         self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
         pw, ph = struct.unpack_from(">II", png_bytes, 16)
         self.assertEqual((pw, ph), (256, 256))
+
+    # ------------------------------------------------------------------ 9. VIVE Tracker 2.0 Cross-FPGA & Bootloader Guards
+    def test_vive_tracker_2_cross_fpga_and_v219_and_bootloader_attacks_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = AppPaths(root=root / "data")
+            paths.ensure_dirs()
+            store = StateStore(paths.state_db_path)
+            lwu = root / "lighthouse_watchman_update.exe"
+            lwu.write_text("fake", encoding="utf-8")
+            steamvr = SteamVrInstallation(steamvr_dir=root, lwu_exe=lwu, ld_library_path=None)
+
+            borealis_v2 = root / "borealis_vive2.fw"
+            borealis_v2.write_bytes(
+                pack_application_fw(make_fake_samg55_app_bin(b"Watchman v3 borealis vive2"), timestamp_epoch=1798272603)
+            )
+            borealis_v3 = root / "borealis_vive3.fw"
+            borealis_v3.write_bytes(
+                pack_application_fw(make_fake_samg55_app_bin(b"Watchman v3 borealis vive3"), timestamp_epoch=1798272603)
+            )
+            aurora_v3_brls = root / "aurora-vive3.fw"
+            aurora_v3_brls.write_bytes(make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=2))
+            unpatched_v226 = root / "aurora-vive2.fw"
+            unpatched_v226_bytes = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
+            unpatched_v226.write_bytes(unpatched_v226_bytes)
+            stock_v2_app = root / "watchmanv3_app_20181109_v1541806442.fw"
+            stock_v2_app.write_bytes(
+                pack_application_fw(make_fake_samg55_app_bin(b"HTC stock tracker 2.0"), timestamp_epoch=1541806442)
+            )
+
+            # Physically a VIVE Tracker 3.0 (0x84020109) stuck in Bootloader with unknown serial!
+            state = _MockDeviceState(0x84020109, 0, False, None)
+            state.serial = "LHR BL"
+            state.mode = "ready_bootloader"
+
+            def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+                if "--target=application" in cmd:
+                    state.flashed_targets.append(("application", Path(cmd[-1])))
+                    # Simulate BOARD_ACCEPTS((0x84020109 >> 8) == 0x840200) FAIL -> immediate bootloader bounce!
+                    state.mode = "ready_bootloader"
+                    return 0, "Successfully updated firmware"
+                if "--target=ice40" in cmd:
+                    state.flashed_targets.append(("ice40", Path(cmd[-1])))
+                    return 0, "Successfully updated firmware"
+                return 0, "OK"
+
+            engine = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=state.interlock,
+                client_factory=lambda _p, _s: _MockWatchmanClient(state),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_runner,
+                sleep_fn=lambda _s: None,
+            )
+
+            # Attack 9A: 3.0 BRLS Aurora FPGA passed to 2.0 Borealis mode MUST be blocked!
+            with self.assertRaisesRegex(SwapError, "BRLS 패치된 Aurora FPGA"):
+                engine.validate_plan_files(
+                    SwapPlan("borealis", "vive_tracker", aurora_v3_brls, borealis_v2)
+                )
+
+            # Attack 9B: 2.0 unpatched CB132 FPGA passed to 3.0 Borealis mode MUST be blocked!
+            with self.assertRaisesRegex(SwapError, "Aurora design v2 이상"):
+                engine.validate_plan_files(
+                    SwapPlan("borealis", "vive_tracker_ver3", unpatched_v226, borealis_v3)
+                )
+
+            # Attack 9C: Factory v2.19 CB132 FPGA passed to 2.0 Borealis mode MUST be blocked!
+            fake_v219_sha = hashlib.sha256(unpatched_v226_bytes).hexdigest()
+            with patch("borealis_swapper.core.swap_engine.VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256", fake_v219_sha):
+                with self.assertRaisesRegex(SwapError, "구버전 v2.19"):
+                    engine.validate_plan_files(
+                        SwapPlan("borealis", "vive_tracker", unpatched_v226, borealis_v2)
+                    )
+
+            # Attack 9D: Blind 2.0 Stock rollback from unknown Bootloader MUST be blocked before ANY flash!
+            with self.assertRaisesRegex(SwapError, "미확인 기기의 순정 롤백을 차단"):
+                engine.execute_swap(
+                    SwapPlan(
+                        "stock",
+                        "vive_tracker",
+                        unpatched_v226,
+                        stock_v2_app,
+                        allow_bootloader_entry=True,
+                    ),
+                    log=lambda _m: None,
+                )
+            self.assertEqual(state.flashed_targets, [])
+
+            # Attack 9E: User picks 2.0 Borealis for a 3.0 in Bootloader -> BOARD_ACCEPTS() bounces before iCE40!
+            with self.assertRaisesRegex(SwapError, "Bootloader\\(28DE:2301\\)로 복귀"):
+                engine.execute_swap(
+                    SwapPlan(
+                        "borealis",
+                        "vive_tracker",
+                        unpatched_v226,
+                        borealis_v2,
+                        allow_bootloader_entry=True,
+                    ),
+                    log=lambda _m: None,
+                )
+            self.assertEqual([t[0] for t in state.flashed_targets], ["application"])
 
 
 if __name__ == "__main__":

@@ -50,11 +50,13 @@ class TestNativeBuilderMakefileParser(unittest.TestCase):
                 "conf/conf_board.h",
                 "include/system/identity.h",
                 "include/board/board_vive_tracker_ver3.h",
+                "include/board/board_vive_tracker.h",
                 "include/board/board_index_controller.h",
                 "src/main.c",
                 "src/lighthouse/sob.c",
                 "src/lighthouse/schedule_beams.c",
                 "src/board/board_vive_tracker_ver3.c",
+                "src/board/board_vive_tracker.c",
                 "src/board/board_index_controller.c",
                 "src/board/board_tl448k6d.c",
                 "thirdparty/json.h/json.h",
@@ -98,6 +100,7 @@ class TestNativeBuilderMakefileParser(unittest.TestCase):
 
             for board, other_board in (
                 ("vive_tracker_ver3", "index_controller"),
+                ("vive_tracker", "vive_tracker_ver3"),
                 ("index_controller", "vive_tracker_ver3"),
             ):
                 all_srcs, ours_set, inc_dirs = resolve_board_build_inputs(repo, board, cmsis_out)
@@ -129,7 +132,7 @@ class TestNativeBuilderMakefileParser(unittest.TestCase):
             cm_func = (cmsis_dir / "core_cmFunc.h").read_text(encoding="utf-8")
             self.assertNotIn(' : "vfpcc"', cm_func)
 
-            for board in ("vive_tracker_ver3", "index_controller"):
+            for board in ("vive_tracker_ver3", "vive_tracker", "index_controller"):
                 all_srcs, ours_set, inc_dirs = resolve_board_build_inputs(
                     BOREALIS_FIXTURE_REPO, board, cmsis_dir
                 )

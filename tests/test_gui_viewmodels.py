@@ -57,6 +57,7 @@ def _make_snapshot(
     aurora_design: int | None,
     app_crc: int = 0x12345678,
     radio_version: int | None = 0x6A00003F,
+    fpga_version: int = 538,
     device_class: str | None = None,
     model_number: str | None = None,
     manufacturer: str | None = None,
@@ -65,20 +66,27 @@ def _make_snapshot(
     buf[0] = 0x05
     struct.pack_into("<I", buf, 1, 1798049792)
     struct.pack_into("<I", buf, 41, hwid)
-    struct.pack_into("<H", buf, 49, 538)
+    struct.pack_into("<H", buf, 49, fpga_version)
     vr = parse_version_report(bytes(buf))
+    ident = classify_hwid(hwid)
+    if ident.profile and ident.profile.requires_unpatched_fpga_for_sleep:
+        can_sleep = (not aurora_design) and (fpga_version >= ident.profile.min_sleep_fpga_version)
+        total_sensors = ident.profile.sensor_count
+    else:
+        can_sleep = bool(aurora_design)
+        total_sensors = ident.profile.sensor_count if ident.profile else 20
     return DeviceSnapshot(
         serial=serial,
         usb_path=f"mock://{serial}",
         version_report=vr,
-        identity=classify_hwid(hwid),
+        identity=ident,
         console_info=ConsoleInfoStatus(
             serial=serial,
             hwid=hwid,
             app_version=vr.fw_timestamp,
             git_tag="borealis" if is_borealis else "stock",
             radio_version=radio_version,
-            fpga_version=538,
+            fpga_version=fpga_version,
         ),
         flash_regions={
             "application": FlashRegionStatus("application", 0x412000, 0x443FFF, 120000, 204800, app_crc, 1),
@@ -86,7 +94,7 @@ def _make_snapshot(
         },
         aurora_design_log=aurora_design,
         beam_status=(
-            BeamScheduleStatus("on", "running", "still", "good", bool(aurora_design), 4, 3.0, 20, "")
+            BeamScheduleStatus("on", "running", "still", "good", can_sleep, 4, 3.0, total_sensors, "")
             if is_borealis
             else None
         ),
@@ -466,6 +474,75 @@ class TestGuiViewModels(unittest.TestCase):
         # Coexisting tracker unlocked immediately!
         self.assertTrue(upd_bl.device_entries[1].is_swappable)
         self.assertEqual(upd_bl.device_entries[1].lock_reason, "")
+
+    def test_vive_tracker_2_cards_badges_and_manual_stock_readiness(self) -> None:
+        # 1) Borealis + CB132 v2.26 (0x021A) -> tracker icon 🎯 + v2.26 success badge
+        snap_ok = _make_snapshot(
+            serial="LHR-V2OK1",
+            hwid=0x84020006,
+            is_borealis=True,
+            aurora_design=None,
+            fpga_version=0x021A,
+        )
+        verdict_ok = self.store.resolve_installed_status(snap_ok)
+        usb_ok = UsbSteamVrDevice(
+            "28de:2300:LHR-V2OK1", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-V2OK1", "Watchman", "Valve",
+            "mock://v2ok", ((0, "mock://v2ok"),), "watchman_v3_app",
+        )
+        entry_ok = ScannedDeviceEntry(
+            usb_ok, snap_ok, verdict_ok, None, False, False, True, "", snap_ok.friendly_name
+        )
+
+        # 2) Borealis + old v2.19 (0x0213) -> warn badge prompting FPGA v2.26 update
+        snap_old = _make_snapshot(
+            serial="LHR-V2OLD",
+            hwid=0x84020006,
+            is_borealis=True,
+            aurora_design=None,
+            fpga_version=0x0213,
+        )
+        verdict_old = self.store.resolve_installed_status(snap_old)
+        usb_old = UsbSteamVrDevice(
+            "28de:2300:LHR-V2OLD", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-V2OLD", "Watchman", "Valve",
+            "mock://v2old", ((0, "mock://v2old"),), "watchman_v3_app",
+        )
+        entry_old = ScannedDeviceEntry(
+            usb_old, snap_old, verdict_old, None, False, False, True, "", snap_old.friendly_name
+        )
+
+        outcome = ScanOutcome(
+            interlock=InterlockReport((usb_ok, usb_old), False, (), True, "ready_multi", None, ()),
+            device_entries=(entry_ok, entry_old),
+            other_vr_devices=(),
+        )
+        cards = build_device_card_models(
+            outcome, selected_device_key=usb_ok.device_key, store=self.store, upstream=None
+        )
+        self.assertEqual(cards[0].category_icon, "🎯")
+        self.assertEqual(cards[0].firmware_badge.text, "Borealis + v2.26 절전 적용")
+        self.assertEqual(cards[0].firmware_badge.tone, "success")
+        self.assertEqual(cards[1].category_icon, "🎯")
+        self.assertEqual(cards[1].firmware_badge.text, "Borealis (FPGA v2.26 필요 · 절전 꺼짐)")
+        self.assertEqual(cards[1].firmware_badge.tone, "warn")
+
+        # 3) Missing local 2.0 stock files -> stock_needs_manual_setup=True & no misleading dump message!
+        incomplete_v2_stock = {
+            "vive_tracker": StockFirmwareSelection("vive_tracker", None, None, (), (), "incomplete")
+        }
+        rd = evaluate_action_readiness(
+            outcome=outcome,
+            selected_device_key=usb_ok.device_key,
+            bootloader_board_choice="vive_tracker",
+            store=self.store,
+            steamvr=self.steamvr,
+            stock_cache=incomplete_v2_stock,
+            upstream=None,
+        )
+        self.assertFalse(rd.stock_can_auto_download)
+        self.assertFalse(rd.stock_enabled)
+        self.assertTrue(rd.stock_needs_manual_setup)
+        self.assertIn("순정 .fw 직접 지정", rd.readiness_summary)
+        self.assertNotIn("공식 덤프", rd.readiness_summary)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from borealis_swapper.config import BOREALIS_BRANCH, STOCK_DUMP_SPECS
-from borealis_swapper.core.device_db import POC_PROFILES
+from borealis_swapper.core.device_db import POC_PROFILES, format_fpga_version
 from borealis_swapper.core.fw_format import TARGET_APPLICATION, TARGET_ICE40
 from borealis_swapper.core.github_sync import UpstreamUpdateStatus, format_iso_date_short
 from borealis_swapper.core.state_store import StateStore
@@ -326,7 +326,10 @@ class AdvancedView(QWidget):
         if snap.is_hmd or not snap.identity.is_poc_supported:
             self.lbl_verdict.setText(entry.lock_reason or "보호 잠금 (콘솔 조회 생략됨)")
             self.lbl_app_info.setText(f"FW 타임스탬프: {snap.version_report.fw_date_utc}")
-            self.lbl_ice_info.setText(f"FPGA ver: 0x{snap.version_report.fpga_version:04X}")
+            self.lbl_ice_info.setText(
+                f"FPGA ver: {format_fpga_version(snap.version_report.fpga_version)} "
+                f"(0x{snap.version_report.fpga_version:04X})"
+            )
             self._set_radio("unknown", "콘솔 조회 생략됨 (비간섭 보호 스캔)")
             self.lbl_telemetry.setText("-")
             return
@@ -364,7 +367,13 @@ class AdvancedView(QWidget):
             elif not inst_sha and remote_short:
                 app_lines.append(f"ℹ️ GitHub 최신 커밋: {remote_short} (로컬 빌드 후 비교 가능)")
         self.lbl_app_info.setText("\n".join(app_lines))
-        self.lbl_ice_info.setText(f"{verdict.ice40_label}\n{verdict.ice40_hash_match}")
+        live_fpga_ver = snap.console_info.fpga_version or snap.version_report.fpga_version
+        fpga_ver_suffix = (
+            f"  (FPGA {format_fpga_version(live_fpga_ver)} / 0x{live_fpga_ver:04X})"
+            if live_fpga_ver
+            else ""
+        )
+        self.lbl_ice_info.setText(f"{verdict.ice40_label}\n{verdict.ice40_hash_match}{fpga_ver_suffix}")
 
         radio_text = (
             f"{verdict.radio_label}\n{verdict.radio_detail}"
@@ -425,9 +434,21 @@ class AdvancedView(QWidget):
         bt = self.selected_board_type()
         sel = stock_cache.get(bt)
         ov_app, ov_ice = store.get_stock_override(bt)
-        self.btn_download_stock.setEnabled((not self._busy) and (bt in STOCK_DUMP_SPECS))
+        has_remote_dump = bt in STOCK_DUMP_SPECS
+        self.btn_download_stock.setEnabled((not self._busy) and has_remote_dump)
+        if has_remote_dump:
+            self.btn_download_stock.setText("순정 펌웨어 다운로드 (Nyabsi 덤프)")
+            self.btn_download_stock.setToolTip(
+                "Nyabsi/lighthouse_flash_dumps 고정 커밋에서 SHA-256 검증된 순정 App/iCE40 펌웨어를 받습니다."
+            )
+        else:
+            self.btn_download_stock.setText("원격 덤프 미제공 (로컬 SteamVR 자동 탐색 / 수동 선택)")
+            self.btn_download_stock.setToolTip(
+                "VIVE Tracker 2.0 순정 App은 원격 덤프가 제공되지 않습니다. "
+                "로컬 SteamVR 폴더를 지정하면 자동 탐색되며, 아래 버튼으로 .fw 파일을 직접 선택할 수도 있습니다."
+            )
 
-        def _origin_tag(path: Path, ov: str) -> str:
+        def _origin_tag(path: Path, ov: str, *, is_v226_fallback: bool = False) -> str:
             try:
                 rp = path.resolve()
             except OSError:
@@ -438,6 +459,8 @@ class AdvancedView(QWidget):
                         return "[수동 지정] "
                 except OSError:
                     pass
+            if is_v226_fallback:
+                return "[공용 CB132 v2.26 폴백] "
             try:
                 if stock_cache_dir.resolve() in rp.parents:
                     return "[덤프 캐시] "
@@ -455,6 +478,11 @@ class AdvancedView(QWidget):
             self.lbl_stock_app.setText("순정 App (.fw): 미확인")
             self.lbl_stock_ice.setText("순정 iCE40 (.fw): 미확인")
             return
+        missing_hint = (
+            "'순정 펌웨어 다운로드' 또는 수동 선택"
+            if has_remote_dump
+            else "SteamVR 폴더 지정 또는 아래 수동 선택"
+        )
         if sel.app_fw and sel.app_fw.path:
             crc = f"0x{sel.app_fw.raw_crc32:08X}" if sel.app_fw.raw_crc32 is not None else "-"
             tag = _origin_tag(sel.app_fw.path, ov_app)
@@ -462,15 +490,15 @@ class AdvancedView(QWidget):
                 f"순정 App: {tag}{sel.app_fw.path.name}  (CRC={crc}, SHA256={sel.app_fw.file_sha256[:10]}...)"
             )
         else:
-            self.lbl_stock_app.setText("순정 App (.fw): 미발견 — '순정 펌웨어 다운로드' 또는 수동 선택")
+            self.lbl_stock_app.setText(f"순정 App (.fw): 미발견 — {missing_hint}")
         if sel.ice40_fw and sel.ice40_fw.path:
             part = sel.ice40_fw.ice40_header.part if sel.ice40_fw.ice40_header else ""
-            tag = _origin_tag(sel.ice40_fw.path, ov_ice)
+            tag = _origin_tag(sel.ice40_fw.path, ov_ice, is_v226_fallback=sel.used_fallback_v226_ice40)
             self.lbl_stock_ice.setText(
                 f"순정 iCE40: {tag}{sel.ice40_fw.path.name}  ({part}, SHA256={sel.ice40_fw.file_sha256[:10]}...)"
             )
         else:
-            self.lbl_stock_ice.setText("순정 iCE40 (.fw): 미발견 — '순정 펌웨어 다운로드' 또는 수동 선택")
+            self.lbl_stock_ice.setText(f"순정 iCE40 (.fw): 미발견 — {missing_hint}")
 
     def update_build_cards(
         self,

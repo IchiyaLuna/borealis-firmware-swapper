@@ -210,8 +210,54 @@ class TestGuiQtSmoke(unittest.TestCase):
                 w for w in self._app.topLevelWidgets() if isinstance(w, StatusPill) and w.isVisible()
             ]
             self.assertEqual(stray_pills, [])
+
+            # Verify 3 supported Bootloader board selector buttons (3.0 / 2.0 / Index)
+            self.assertEqual(
+                set(home._board_buttons.keys()),
+                {"vive_tracker_ver3", "vive_tracker", "index_controller"},
+            )
         finally:
             home.close()
+
+    def test_advanced_view_disables_remote_stock_download_for_vive_tracker_2(self) -> None:
+        from borealis_swapper.core.state_store import StateStore
+        from borealis_swapper.core.steamvr_locator import StockFirmwareSelection
+        from borealis_swapper.gui.views.advanced_view import AdvancedView
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = StateStore(root / "state.json")
+            adv = AdvancedView()
+            try:
+                adv.set_selected_board_type("vive_tracker")
+                self.assertEqual(adv.selected_board_type(), "vive_tracker")
+                adv.update_steamvr_and_stock(
+                    steamvr=None,
+                    stock_cache={
+                        "vive_tracker": StockFirmwareSelection("vive_tracker", None, None, (), (), "incomplete")
+                    },
+                    store=store,
+                    stock_cache_dir=root / "stock",
+                )
+                self.assertFalse(adv.btn_download_stock.isEnabled())
+                self.assertIn("원격 덤프 미제공", adv.btn_download_stock.text())
+                self.assertIn("SteamVR", adv.lbl_stock_app.text())
+
+                adv.set_selected_board_type("vive_tracker_ver3")
+                adv.update_steamvr_and_stock(
+                    steamvr=None,
+                    stock_cache={
+                        "vive_tracker_ver3": StockFirmwareSelection(
+                            "vive_tracker_ver3", None, None, (), (), "incomplete"
+                        )
+                    },
+                    store=store,
+                    stock_cache_dir=root / "stock",
+                )
+                self.assertTrue(adv.btn_download_stock.isEnabled())
+                self.assertIn("Nyabsi", adv.btn_download_stock.text())
+            finally:
+                adv.close()
 
 
 if __name__ == "__main__":

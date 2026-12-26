@@ -18,7 +18,7 @@ from borealis_swapper.core.app_updater import (
     check_app_update,
     download_and_verify_app_update,
 )
-from borealis_swapper.core.device_db import POC_PROFILES
+from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
 from borealis_swapper.core.fw_format import inspect_fw_file
 from borealis_swapper.core.github_sync import (
     AuroraSyncResult,
@@ -164,7 +164,7 @@ class DeviceScanWorker(QThread):
                     "유선 VR 헤드셋(HMD)은 오플래싱 방지를 위해 보호 잠금되어 있습니다. 연결을 유지해도 안전합니다."
                     if is_hmd
                     else (
-                        "현재 버전은 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 지원합니다."
+                        "현재 버전은 VIVE Tracker 3.0 · 2.0(2018) 및 Valve Index Controller만 스왑을 지원합니다."
                         if is_unsupported
                         else (
                             "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 해당 기기를 복구하거나 분리해야 합니다."
@@ -363,7 +363,7 @@ class DeviceScanWorker(QThread):
             if is_hmd:
                 lock_reason = "유선 VR 헤드셋(HMD)은 오플래싱 방지를 위해 보호 잠금되어 있습니다. 연결을 유지해도 안전합니다."
             elif is_unsupported:
-                lock_reason = "현재 버전은 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 지원합니다."
+                lock_reason = "현재 버전은 VIVE Tracker 3.0 · 2.0(2018) 및 Valve Index Controller만 스왑을 지원합니다."
             elif has_bootloader_coexisting:
                 lock_reason = "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 해당 기기를 복구하거나 분리해야 합니다."
             else:
@@ -618,11 +618,18 @@ class SyncAndBuildWorker(QThread):
                     "aurora_design": info.aurora_design,
                     "fpga_part": info.ice40_header.part if info.ice40_header else "",
                 }
-                log(
-                    f"   Aurora 검증 완료 [{bt}]: {info.path.name if info.path else ''} "
-                    f"(design v{info.aurora_design}, {info.ice40_header.part if info.ice40_header else ''}, "
-                    f"SHA256={info.file_sha256[:12]}...)"
-                )
+                prof = ALL_PROFILES.get(bt)
+                fpga_part = info.ice40_header.part if info.ice40_header else ""
+                if prof is not None and prof.requires_unpatched_fpga_for_sleep:
+                    log(
+                        f"   Valve CB132 v2.26 검증 완료 [{bt}]: {info.path.name if info.path else ''} "
+                        f"(미패치 순정, TS4231 절전용, {fpga_part}, SHA256={info.file_sha256[:12]}...)"
+                    )
+                else:
+                    log(
+                        f"   Aurora 검증 완료 [{bt}]: {info.path.name if info.path else ''} "
+                        f"(design v{info.aurora_design}, {fpga_part}, SHA256={info.file_sha256[:12]}...)"
+                    )
             self.store.record_aurora(
                 aur_res.tag_name,
                 aur_res.asset_name,

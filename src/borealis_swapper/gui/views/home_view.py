@@ -44,6 +44,7 @@ class HomeView(QWidget):
     prepare_borealis_requested = Signal()
     prepare_stock_requested = Signal()
     pick_steamvr_requested = Signal()
+    open_stock_settings_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -99,7 +100,7 @@ class HomeView(QWidget):
         empty_lay = QVBoxLayout(self.empty_card)
         empty_lay.setContentsMargins(20, 22, 20, 22)
         empty_lay.setSpacing(6)
-        lbl_empty_t = QLabel("연결된 Vive Tracker 3.0 또는 Valve Index Controller가 없습니다")
+        lbl_empty_t = QLabel("연결된 Vive Tracker 3.0 · 2.0(2018) 또는 Valve Index Controller가 없습니다")
         lbl_empty_t.setObjectName("CardTitle")
         lbl_empty_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_empty_d = QLabel(
@@ -155,9 +156,15 @@ class HomeView(QWidget):
         self.btn_quick_prep_stock.setVisible(False)
         self.btn_quick_prep_stock.clicked.connect(self.prepare_stock_requested.emit)
 
+        self.btn_quick_manual_stock = QPushButton("순정 .fw 직접 지정")
+        self.btn_quick_manual_stock.setObjectName("GhostButton")
+        self.btn_quick_manual_stock.setVisible(False)
+        self.btn_quick_manual_stock.clicked.connect(self.open_stock_settings_requested.emit)
+
         dock_top.addWidget(self.btn_quick_steamvr)
         dock_top.addWidget(self.btn_quick_prep_borealis)
         dock_top.addWidget(self.btn_quick_prep_stock)
+        dock_top.addWidget(self.btn_quick_manual_stock)
         dock_lay.addLayout(dock_top)
 
         # Bootloader board selector (only visible when a 28DE:2301 recovery card is selected)
@@ -326,7 +333,9 @@ class HomeView(QWidget):
         self.lbl_bl_guard.setText(model.bootloader_guard_note)
         self.lbl_bl_guard.setVisible(bool(model.bootloader_guard_note))
 
-        self.btn_quick_steamvr.setVisible((not model.has_lwu) and (not busy))
+        self.btn_quick_steamvr.setVisible(
+            ((not model.has_lwu) or model.stock_needs_manual_setup) and (not busy)
+        )
         self.btn_quick_prep_borealis.setVisible(
             bool(model.selected_device_key)
             and model.has_lwu
@@ -339,6 +348,11 @@ class HomeView(QWidget):
             and model.stock_allowed_by_bootloader_guard
             and (not model.stock_files_ready)
             and model.stock_can_auto_download
+            and (not busy)
+        )
+        self.btn_quick_manual_stock.setVisible(
+            bool(model.selected_device_key)
+            and model.stock_needs_manual_setup
             and (not busy)
         )
 
@@ -358,5 +372,10 @@ class HomeView(QWidget):
         self.btn_swap_stock.setEnabled((not busy) and model.stock_enabled)
         if model.bootloader_guard_note and not model.stock_allowed_by_bootloader_guard:
             self.btn_swap_stock.setToolTip(model.bootloader_guard_note)
+        elif model.stock_needs_manual_setup:
+            self.btn_swap_stock.setToolTip(
+                "로컬 SteamVR에서 이 기종의 순정 펌웨어(.fw)를 찾지 못했습니다. "
+                "SteamVR 폴더를 지정하거나 '순정 .fw 직접 지정'을 통해 수동으로 선택해 주세요."
+            )
         else:
             self.btn_swap_stock.setToolTip("")

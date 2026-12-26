@@ -493,7 +493,7 @@ def _build_no_watchman_v3_reason(other_vr_devices: tuple[UsbSteamVrDevice, ...])
     if not other_vr_devices:
         return (
             "연결된 Watchman v3 기기가 없습니다. "
-            "작업할 Vive Tracker 3.0 또는 Valve Index Controller를 USB 데이터 케이블로 PC에 직결해 주세요."
+            "작업할 Vive Tracker 3.0 · 2.0(2018) 또는 Valve Index Controller를 USB 데이터 케이블로 PC에 직결해 주세요."
         )
     has_radio = any(_is_watchman_radio(d) or _is_doorman_dongle(d) for d in other_vr_devices)
     has_hmd = any(_is_hmd_device(d) for d in other_vr_devices)
@@ -507,7 +507,7 @@ def _build_no_watchman_v3_reason(other_vr_devices: tuple[UsbSteamVrDevice, ...])
     label = " · ".join(parts)
     return (
         f"현재 감지된 장치({label} {len(other_vr_devices)}대)는 스왑 대상(Watchman v3)이 아닙니다. "
-        "기존 동글·HMD는 꽂아 두셔도 되며, 작업할 Vive Tracker 3.0 또는 Index Controller를 USB 데이터 케이블로 연결해 주세요."
+        "기존 동글·HMD는 꽂아 두셔도 되며, 작업할 Vive Tracker 3.0 · 2.0(2018) 또는 Index Controller를 USB 데이터 케이블로 연결해 주세요."
     )
 
 

@@ -143,6 +143,7 @@ class ActionReadinessModel:
     readiness_tone: str  # "safe" | "info" | "warn" | "muted"
     bootloader_guard_note: str
     can_manual_backup: bool
+    stock_needs_manual_setup: bool = False
 
 
 @dataclass(frozen=True)
@@ -390,7 +391,7 @@ def build_safety_banner_model(outcome: ScanOutcome | None) -> SafetyBannerModel:
         detail = (
             f"기타 VR 장치 {other_cnt}대는 꽂아 두셔도 됩니다. 작업할 트래커 또는 컨트롤러를 USB 데이터 케이블로 연결하세요."
             if other_cnt > 0
-            else "작업할 Vive Tracker 3.0 또는 Valve Index Controller를 USB 데이터 케이블로 연결하세요."
+            else "작업할 Vive Tracker 3.0 · 2.0(2018) 또는 Valve Index Controller를 USB 데이터 케이블로 연결하세요."
         )
         return SafetyBannerModel(
             tone="warn",
@@ -411,7 +412,7 @@ def build_safety_banner_model(outcome: ScanOutcome | None) -> SafetyBannerModel:
         return SafetyBannerModel(
             tone="warn",
             title="지원 기기 대기 중 (감지된 기기는 보호 잠금 또는 미지원 대상)",
-            detail="Vive Tracker 3.0 또는 Valve Index Controller를 USB 데이터 케이블로 연결해 주세요.",
+            detail="Vive Tracker 3.0 · 2.0(2018) 또는 Valve Index Controller를 USB 데이터 케이블로 연결해 주세요.",
             compact=True,
         )
     return SafetyBannerModel(
@@ -428,7 +429,7 @@ def _category_icon_for_entry(entry: ScannedDeviceEntry) -> str:
     if entry.is_hmd_locked:
         return "🥽"
     bt = entry.detected_board_type
-    if bt == "vive_tracker_ver3":
+    if bt in ("vive_tracker_ver3", "vive_tracker"):
         return "🎯"
     if bt == "index_controller":
         return "🎮"
@@ -499,10 +500,18 @@ def _firmware_and_update_badges(
         elif v.installed_short_sha:
             update_badge = BadgeSpec(f"커밋 {v.installed_short_sha}", "muted")
 
+    prof = ALL_PROFILES.get(bt)
+    uses_unpatched_sleep = bool(prof is not None and prof.requires_unpatched_fpga_for_sleep)
     if v.mode == "borealis_aurora":
-        fw_badge = BadgeSpec("Borealis + Aurora 절전 적용", "success")
+        fw_badge = BadgeSpec(
+            "Borealis + v2.26 절전 적용" if uses_unpatched_sleep else "Borealis + Aurora 절전 적용",
+            "success",
+        )
     elif v.mode == "borealis_no_aurora":
-        fw_badge = BadgeSpec("Borealis (순정 FPGA · 절전 꺼짐)", "warn")
+        fw_badge = BadgeSpec(
+            "Borealis (FPGA v2.26 필요 · 절전 꺼짐)" if uses_unpatched_sleep else "Borealis (순정 FPGA · 절전 꺼짐)",
+            "warn",
+        )
     elif v.mode == "stock":
         fw_badge = BadgeSpec("순정 SteamVR 펌웨어", "muted")
     else:
@@ -653,9 +662,9 @@ def evaluate_action_readiness(
             stock_button_text="순정 SteamVR로 되돌리기",
             stock_enabled=False,
             readiness_summary=(
-                "SteamVR 경로가 확인되지 않았습니다. '고급 · 진단'에서 SteamVR 폴더를 지정해 주세요."
+                "SteamVR 경로가 확인되지 않았습니다. 아래 'SteamVR 폴더 지정' 또는 '고급 · 진단'에서 SteamVR 폴더를 지정해 주세요."
                 if not has_lwu
-                else "위 목록에서 스왑할 Vive Tracker 3.0 또는 Index Controller 카드를 선택하세요."
+                else "위 목록에서 스왑할 Vive Tracker 3.0 · 2.0(2018) 또는 Index Controller 카드를 선택하세요."
             ),
             readiness_tone="warn" if not has_lwu else "muted",
             bootloader_guard_note="",
@@ -744,6 +753,9 @@ def evaluate_action_readiness(
     stock_needs_auto_prepare = (
         has_lwu and stock_allowed_bl and (not stock_files_ready) and stock_can_auto_download
     )
+    stock_needs_manual_setup = (
+        has_lwu and stock_allowed_bl and (not stock_files_ready) and (not stock_can_auto_download)
+    )
     if stock_files_ready or not stock_can_auto_download:
         stock_btn_text = "순정 SteamVR로 되돌리기"
     else:
@@ -752,15 +764,34 @@ def evaluate_action_readiness(
     borealis_enabled = has_lwu
     stock_enabled = has_lwu and stock_allowed_bl and (stock_files_ready or stock_can_auto_download)
 
+    prof_sel = ALL_PROFILES.get(bt)
+    borealis_pair_label = (
+        "Borealis + CB132 v2.26"
+        if (prof_sel is not None and prof_sel.requires_unpatched_fpga_for_sleep)
+        else "Borealis + Aurora"
+    )
+
     if not has_lwu:
-        summary = "SteamVR(lighthouse_watchman_update.exe)을 찾지 못했습니다. '고급 · 진단'에서 경로를 지정해 주세요."
+        summary = "SteamVR(lighthouse_watchman_update.exe)을 찾지 못했습니다. 'SteamVR 폴더 지정'으로 설치 폴더를 선택해 주세요."
         tone = "warn"
     elif is_bl and not stock_allowed_bl:
         summary = "Bootloader 복구 모드: 실제 기종을 선택한 뒤 'Borealis로 안전 복구'를 진행하세요."
         tone = "warn"
     elif borealis_files_ready and stock_files_ready:
-        summary = "Borealis+Aurora 및 순정 펌웨어가 모두 준비되어 즉시 스왑할 수 있습니다."
+        summary = f"{borealis_pair_label} 및 순정 펌웨어가 모두 준비되어 즉시 스왑할 수 있습니다."
         tone = "safe"
+    elif stock_needs_manual_setup and not borealis_files_ready:
+        summary = (
+            "Borealis 적용 클릭 시 최신 빌드 후 바로 진행합니다 · "
+            "순정 복구는 SteamVR 폴더 재지정 또는 '순정 .fw 직접 지정'이 필요합니다."
+        )
+        tone = "info"
+    elif stock_needs_manual_setup:
+        summary = (
+            f"{borealis_pair_label} 준비 완료 · "
+            "순정 복구에는 SteamVR 폴더 재지정 또는 '순정 .fw 직접 지정'이 필요합니다."
+        )
+        tone = "info"
     elif not borealis_files_ready and not stock_files_ready:
         summary = "원하는 버튼을 누르면 필요한 펌웨어 준비(빌드/다운로드) 후 스왑으로 자동 이어집니다."
         tone = "info"
@@ -768,7 +799,7 @@ def evaluate_action_readiness(
         summary = "순정 펌웨어 준비 완료 · Borealis 적용 클릭 시 최신 빌드 후 바로 진행합니다."
         tone = "info"
     else:
-        summary = "Borealis+Aurora 준비 완료 · 순정 복구 클릭 시 공식 덤프 검증 다운로드 후 바로 진행합니다."
+        summary = f"{borealis_pair_label} 준비 완료 · 순정 복구 클릭 시 공식 덤프 검증 다운로드 후 바로 진행합니다."
         tone = "safe"
 
     can_manual_backup = (not is_bl) and (snap is not None) and selected_entry.is_swappable
@@ -795,6 +826,7 @@ def evaluate_action_readiness(
         readiness_tone=tone,
         bootloader_guard_note=bl_guard_note,
         can_manual_backup=can_manual_backup,
+        stock_needs_manual_setup=stock_needs_manual_setup,
     )
 
 

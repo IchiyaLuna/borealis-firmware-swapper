@@ -8,6 +8,7 @@ import json
 import re
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,7 +19,12 @@ from borealis_swapper.config import (
 )
 from borealis_swapper.core.device_db import POC_PROFILES
 from borealis_swapper.core.fw_format import pack_application_fw
-from borealis_swapper.core.github_sync import SyncError, sync_stock_firmware_dump
+from borealis_swapper.core.github_sync import (
+    AuroraReleaseInfo,
+    SyncError,
+    sync_aurora_fpga,
+    sync_stock_firmware_dump,
+)
 from borealis_swapper.core.steamvr_locator import discover_stock_firmware
 from tests.test_fw_format import make_fake_ice40_fw, make_fake_samg55_app_bin
 
@@ -43,10 +49,13 @@ def _sha256(data: bytes) -> str:
 
 
 class TestStockDumpSync(unittest.TestCase):
-    def test_stock_dump_specs_cover_all_poc_boards_with_pinned_digests(self) -> None:
+    def test_stock_dump_specs_cover_remote_dump_poc_boards_with_pinned_digests(self) -> None:
         hex40 = re.compile(r"^[0-9a-f]{40}$")
         hex64 = re.compile(r"^[0-9a-f]{64}$")
         for profile in POC_PROFILES:
+            if not profile.has_remote_stock_dump:
+                self.assertNotIn(profile.board_type, STOCK_DUMP_SPECS)
+                continue
             self.assertIn(profile.board_type, STOCK_DUMP_SPECS)
             spec = STOCK_DUMP_SPECS[profile.board_type]
             self.assertRegex(spec.commit_sha, hex40)
@@ -204,10 +213,90 @@ class TestStockDumpSync(unittest.TestCase):
             # Bad FPGA file must be deleted on validation failure
             self.assertFalse((cache_dir / "vive_tracker_ver3/vive_tracker_ver3_fpga.fw").exists())
 
-    def test_sync_rejects_unsupported_board(self) -> None:
+    def test_sync_rejects_unsupported_board_and_guides_vive_tracker_2_to_steamvr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(SyncError):
                 sync_stock_firmware_dump("tl448k6d", Path(td))
+            with self.assertRaisesRegex(SyncError, "로컬 SteamVR"):
+                sync_stock_firmware_dump("vive_tracker", Path(td))
+
+    def test_sync_aurora_fpga_normalizes_extensionless_vive2_and_blocks_patched_vive2(self) -> None:
+        def _build_zip(v3_bytes: bytes, idx_bytes: bytes, v2_bytes: bytes, v2_name: str = "aurora-vive2") -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("aurora-vive3.fw", v3_bytes)
+                zf.writestr("aurora-index.fw", idx_bytes)
+                zf.writestr(v2_name, v2_bytes)
+            return buf.getvalue()
+
+        good_v3 = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=2)
+        good_idx = make_fake_ice40_fw("iCE40HX8K-BG121", aurora_design=2)
+        good_v2 = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
+
+        # 1) Valid zip with extensionless `aurora-vive2` -> normalized to `aurora-vive2.fw`!
+        zip_ok = _build_zip(good_v3, good_idx, good_v2, v2_name="aurora-vive2")
+        rel_ok = AuroraReleaseInfo(
+            tag_name="v0.0.1-fpga",
+            asset_name="Aurora-FPGA-firmware.zip",
+            download_url="https://github.com/Nyabsi/Borealis/releases/download/v0.0.1-fpga/Aurora-FPGA-firmware.zip",
+            expected_sha256=_sha256(zip_ok),
+            published_at="2026-12-20T00:00:00Z",
+            html_url="https://github.com/Nyabsi/Borealis/releases/tag/v0.0.1-fpga",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_ok),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_ok),
+                ),
+            ):
+                res = sync_aurora_fpga(Path(td) / "aurora")
+            self.assertIn("vive_tracker", res.fpga_files)
+            v2_info = res.fpga_files["vive_tracker"]
+            self.assertTrue(v2_info.is_valid)
+            self.assertFalse(v2_info.is_aurora)
+            self.assertEqual(v2_info.aurora_design, 0)
+            assert v2_info.path is not None
+            self.assertEqual(v2_info.path.name, "aurora-vive2.fw")
+            self.assertTrue(v2_info.path.is_file())
+
+        # 2) Tampered `aurora-vive2` containing BRLS design=2 MUST be rejected!
+        zip_patched_v2 = _build_zip(good_v3, good_idx, good_v3, v2_name="aurora-vive2")
+        rel_bad = AuroraReleaseInfo(
+            tag_name="v0.0.1-bad",
+            asset_name="Aurora-FPGA-firmware.zip",
+            download_url="https://github.com/Nyabsi/Borealis/releases/download/v0.0.1-bad/Aurora-FPGA-firmware.zip",
+            expected_sha256=_sha256(zip_patched_v2),
+            published_at="2026-12-20T00:00:00Z",
+            html_url="https://github.com/Nyabsi/Borealis/releases/tag/v0.0.1-bad",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_bad),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_patched_v2),
+                ),
+            ):
+                with self.assertRaisesRegex(SyncError, "BRLS 패치 FPGA"):
+                    sync_aurora_fpga(Path(td) / "aurora")
+
+        # 3) Known pre-v2.24 non-sleeping v2.19 FPGA stuffed into `aurora-vive2` MUST be rejected!
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_ok),
+                patch(
+                    "borealis_swapper.core.github_sync.VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256",
+                    _sha256(good_v2),
+                ),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_ok),
+                ),
+            ):
+                with self.assertRaisesRegex(SyncError, "v2.19"):
+                    sync_aurora_fpga(Path(td) / "aurora")
 
 
 if __name__ == "__main__":

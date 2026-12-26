@@ -1,8 +1,9 @@
 """Hardware ID (HWID) classification for Watchman v3 devices.
 
-PoC explicitly enables swapping for:
-  - HTC VIVE Tracker 3.0 (`vive_tracker_ver3`, HWID 0x840201xx)
-  - Valve Index Controller (`index_controller`, HWID 0x1108xxxx - 0x110Fxxxx)
+Supported swap targets:
+  - HTC VIVE Tracker 3.0 (`vive_tracker_ver3`, HWID 0x840201xx, TS4631 + Aurora BRLS design >= 2)
+  - HTC VIVE Tracker (2018 / 2.0) (`vive_tracker`, HWID 0x840200xx, TS4231 + unpatched Valve CB132 >= v2.24)
+  - Valve Index Controller (`index_controller`, HWID 0x1108xxxx - 0x110Fxxxx, TS4631 + Aurora BRLS design >= 2)
 
 Other Watchman v3 boards are still recognized for clear identification and safe rejection.
 """
@@ -20,16 +21,48 @@ SENSOR_NAMES: dict[int, str] = {
 }
 
 
+def format_fpga_version(fpga_version: int | None) -> str:
+    """Format Valve Watchman v3 16-bit FPGA version ((major << 8) | minor), e.g. 0x021A -> 'v2.26'."""
+    if not fpga_version or fpga_version <= 0:
+        return "미확인"
+    return f"v{(fpga_version >> 8) & 0xFF}.{fpga_version & 0xFF}"
+
+
 @dataclass(frozen=True)
 class BoardProfile:
     board_type: str  # Borealis Makefile BOARD_TYPE
     display_name: str
     aurora_filename: str  # Expected file inside Aurora-FPGA-firmware.zip
     expected_fpga_part: str  # Lattice iCE40 package (CB132 vs BG121)
-    required_sleep_design: int  # BOARD_SLEEP_DESIGN (0 if stock FPGA sleeps)
+    required_sleep_design: int  # BOARD_SLEEP_DESIGN (0 if unpatched stock FPGA sleeps)
     poc_supported: bool
     sensor_count: int
     stock_manifest_hints: tuple[str, ...]  # Substrings/models to match in SteamVR
+    min_sleep_fpga_version: int = 0  # Minimum unpatched FPGA version for sleep (0x0218 = v2.24 for TS4231)
+    aurora_archive_aliases: tuple[str, ...] = ()  # Alternate names accepted inside Aurora zip
+    has_remote_stock_dump: bool = False  # True when pinned remote stock dump exists in STOCK_DUMP_SPECS
+
+    @property
+    def requires_unpatched_fpga_for_sleep(self) -> bool:
+        return self.required_sleep_design == 0 and self.min_sleep_fpga_version > 0
+
+    @property
+    def aurora_cache_filename(self) -> str:
+        """Normalized `.fw` filename stored in local cache (e.g. 'aurora-vive2' -> 'aurora-vive2.fw')."""
+        if not self.aurora_filename:
+            return ""
+        if self.aurora_filename.lower().endswith(".fw"):
+            return self.aurora_filename
+        return f"{self.aurora_filename}.fw"
+
+    @property
+    def aurora_archive_candidates(self) -> tuple[str, ...]:
+        """Ordered candidate filenames when extracting from `Aurora-FPGA-firmware.zip`."""
+        cands: list[str] = []
+        for name in (self.aurora_cache_filename, self.aurora_filename, *self.aurora_archive_aliases):
+            if name and name not in cands:
+                cands.append(name)
+        return tuple(cands)
 
 
 VIVE_TRACKER_3 = BoardProfile(
@@ -40,7 +73,8 @@ VIVE_TRACKER_3 = BoardProfile(
     required_sleep_design=2,
     poc_supported=True,
     sensor_count=20,
-    stock_manifest_hints=("vive_tracker_3", "tracker_3", "tracker3", "vive_tracker_ver3", "840201"),
+    stock_manifest_hints=("vive_tracker_3", "tracker_3", "tracker3", "vive_tracker_ver3", "0x840201"),
+    has_remote_stock_dump=True,
 )
 
 INDEX_CONTROLLER = BoardProfile(
@@ -55,27 +89,30 @@ INDEX_CONTROLLER = BoardProfile(
         "knuckles",
         "indexcontroller",
         "index_controller",
-        "110f",
-        "110e",
-        "110d",
-        "110c",
-        "110b",
-        "110a",
-        "1109",
-        "1108",
+        "0x110f",
+        "0x110e",
+        "0x110d",
+        "0x110c",
+        "0x110b",
+        "0x110a",
+        "0x1109",
+        "0x1108",
     ),
+    has_remote_stock_dump=True,
 )
 
-# Recognized for clear UI feedback, disabled in PoC
 VIVE_TRACKER_2 = BoardProfile(
     board_type="vive_tracker",
     display_name="HTC VIVE Tracker (2018 / 2.0)",
     aurora_filename="aurora-vive2",
     expected_fpga_part="iCE40HX8K-CB132",
     required_sleep_design=0,
-    poc_supported=False,
+    poc_supported=True,
     sensor_count=22,
-    stock_manifest_hints=("vive_tracker_pro", "vive_tracker_2", "840200"),
+    stock_manifest_hints=("vive_tracker_pro", "vive_tracker_2", "tracker_2", "0x840200"),
+    min_sleep_fpga_version=0x0218,
+    aurora_archive_aliases=("aurora-vive2.fw",),
+    has_remote_stock_dump=False,
 )
 
 TUNDRA_TRACKER = BoardProfile(
@@ -97,10 +134,10 @@ VIVE_CONTROLLER_PRO = BoardProfile(
     required_sleep_design=0,
     poc_supported=False,
     sensor_count=24,
-    stock_manifest_hints=("vive_controller_pro", "810200", "830200"),
+    stock_manifest_hints=("vive_controller_pro", "0x810200", "0x830200"),
 )
 
-POC_PROFILES: tuple[BoardProfile, ...] = (VIVE_TRACKER_3, INDEX_CONTROLLER)
+POC_PROFILES: tuple[BoardProfile, ...] = (VIVE_TRACKER_3, VIVE_TRACKER_2, INDEX_CONTROLLER)
 ALL_PROFILES: dict[str, BoardProfile] = {
     p.board_type: p
     for p in (

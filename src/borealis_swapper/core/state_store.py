@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from borealis_swapper.core.device_db import ALL_PROFILES, format_fpga_version
 from borealis_swapper.core.watchman_hid import DeviceSnapshot
 
 
@@ -314,6 +315,7 @@ class StateStore:
         aurora_tag: str | None = None,
         radio_version: int | None = None,
         radio_kind: str = "",
+        ice40_kind: str | None = None,
     ) -> None:
         with self._lock:
             dev = self.data.setdefault("devices", {}).setdefault(serial, {})
@@ -324,7 +326,14 @@ class StateStore:
                 dev["last_app_crc32"] = f"0x{app_crc32:08X}"
             if ice40_flash_crc32 is not None:
                 dev["last_ice40_flash_crc32"] = f"0x{ice40_flash_crc32:08X}"
-                dev["last_ice40_kind"] = "aurora" if target_mode == "borealis" else "stock"
+                if ice40_kind is not None:
+                    dev["last_ice40_kind"] = ice40_kind
+                else:
+                    prof = ALL_PROFILES.get(board_type)
+                    if target_mode == "borealis" and prof is not None and prof.required_sleep_design == 0:
+                        dev["last_ice40_kind"] = "valve_sleep"
+                    else:
+                        dev["last_ice40_kind"] = "aurora" if target_mode == "borealis" else "stock"
             if radio_version is not None:
                 dev["last_radio_version"] = f"0x{radio_version:08X}"
             if radio_kind:
@@ -382,24 +391,12 @@ class StateStore:
             else:
                 app_hash_match = f"온플래시 CRC-32: {app_crc_hex}"
 
-        # 2) iCE40 FPGA verdict via boot log `FPGA: Borealis design N` + beam status + recorded flash CRC-32
+        # 2) iCE40 FPGA verdict: branch between TS4231 unpatched-Valve-FPGA boards (2.0) vs TS4631 BRLS-Aurora boards (3.0/Index)
+        profile = snapshot.identity.profile
         ice_crc_hex = f"0x{ice_reg.crc32:08X}" if ice_reg else "미확인"
         rec_ice_crc = str(dev_rec.get("last_ice40_flash_crc32") or "").lower()
-        req_design = snapshot.identity.profile.required_sleep_design if snapshot.identity.profile else 0
-        aurora_detected = False
-        if snapshot.aurora_design_log and snapshot.aurora_design_log >= req_design:
-            aurora_detected = True
-            ice40_label = f"Aurora FPGA (design v{snapshot.aurora_design_log})"
-        elif snapshot.beam_status and snapshot.beam_status.fpga_can_sleep and snapshot.is_borealis:
-            aurora_detected = True
-            ice40_label = f"Aurora FPGA (TS4631 슬립 활성, design >= {req_design})"
-        elif ice_reg and rec_ice_crc == ice_crc_hex.lower() and dev_rec.get("last_ice40_kind") == "aurora":
-            aurora_detected = True
-            ice40_label = "Aurora FPGA (이전 스왑 CRC-32 일치)"
-        elif snapshot.is_borealis and snapshot.beam_status and not snapshot.beam_status.fpga_can_sleep:
-            ice40_label = "순정 Valve iCE40 FPGA (TS4631 슬립 불가)"
-        else:
-            ice40_label = "순정 Valve iCE40 FPGA (추정)"
+        live_fpga_ver = snapshot.console_info.fpga_version or snapshot.version_report.fpga_version
+        ver_str = format_fpga_version(live_fpga_ver)
 
         if ice_reg and rec_ice_crc == ice_crc_hex.lower():
             ice40_hash_match = f"스왑 기록 CRC-32 일치 ({ice_crc_hex}, {ice_reg.used_bytes:,}B)"
@@ -408,27 +405,94 @@ class StateStore:
         else:
             ice40_hash_match = "파티션 CRC 미확인"
 
-        power_ok = bool(
-            snapshot.is_borealis
-            and aurora_detected
-            and (snapshot.beam_status is None or snapshot.beam_status.mode == "on")
-        )
+        if profile is not None and profile.requires_unpatched_fpga_for_sleep:
+            # VIVE Tracker 2.0 (TS4231): requires `!fpga_design && fpga_version() >= 0x0218` (unpatched Valve CB132 >= v2.24)
+            has_brls_patch = bool(snapshot.aurora_design_log and snapshot.aurora_design_log > 0)
+            sleep_fpga_ready = False
+            if snapshot.is_borealis:
+                if has_brls_patch:
+                    mode = "borealis_no_aurora"
+                    ice40_label = (
+                        f"패치된 Aurora FPGA (design v{snapshot.aurora_design_log} — "
+                        "TS4231 절전 불가, 순정 v2.26 필요)"
+                    )
+                    summary = f"{app_label} (주의: TS4231은 미패치 순정 FPGA v2.26 필요 — 절전 꺼짐)"
+                elif (
+                    live_fpga_ver >= profile.min_sleep_fpga_version
+                    and (snapshot.beam_status is None or snapshot.beam_status.fpga_can_sleep)
+                ):
+                    sleep_fpga_ready = True
+                    mode = "borealis_aurora"
+                    ice40_label = f"순정 Valve iCE40 FPGA ({ver_str}, TS4231 절전 활성)"
+                    summary = f"{app_label} + {ice40_label}"
+                elif snapshot.beam_status and snapshot.beam_status.fpga_can_sleep:
+                    sleep_fpga_ready = True
+                    mode = "borealis_aurora"
+                    ice40_label = "순정 Valve iCE40 FPGA (TS4231 절전 활성)"
+                    summary = f"{app_label} + {ice40_label}"
+                else:
+                    mode = "borealis_no_aurora"
+                    min_ver_str = format_fpga_version(profile.min_sleep_fpga_version)
+                    ice40_label = (
+                        f"구버전 순정 Valve iCE40 FPGA ({ver_str} < {min_ver_str} — TS4231 절전 불가)"
+                    )
+                    summary = f"{app_label} (주의: FPGA {ver_str} 구버전 — v2.26 업데이트 필요, 절전 꺼짐)"
+            else:
+                if has_brls_patch:
+                    mode = "mixed_or_unknown"
+                    ice40_label = f"Aurora 패치 FPGA (design v{snapshot.aurora_design_log})"
+                    summary = f"혼합 상태: {app_label} + {ice40_label}"
+                else:
+                    mode = "stock"
+                    ice40_label = (
+                        f"순정 Valve iCE40 FPGA ({ver_str})"
+                        if live_fpga_ver
+                        else "순정 Valve iCE40 FPGA (추정)"
+                    )
+                    summary = "순정 SteamVR 펌웨어 (Stock App + Stock FPGA)"
+
+            power_ok = bool(
+                snapshot.is_borealis
+                and sleep_fpga_ready
+                and (snapshot.beam_status is None or snapshot.beam_status.mode == "on")
+            )
+        else:
+            req_design = profile.required_sleep_design if profile else 0
+            aurora_detected = False
+            if snapshot.aurora_design_log and (req_design == 0 or snapshot.aurora_design_log >= req_design):
+                aurora_detected = True
+                ice40_label = f"Aurora FPGA (design v{snapshot.aurora_design_log})"
+            elif snapshot.beam_status and snapshot.beam_status.fpga_can_sleep and snapshot.is_borealis:
+                aurora_detected = True
+                ice40_label = f"Aurora FPGA (TS4631 슬립 활성, design >= {req_design})"
+            elif ice_reg and rec_ice_crc == ice_crc_hex.lower() and dev_rec.get("last_ice40_kind") == "aurora":
+                aurora_detected = True
+                ice40_label = "Aurora FPGA (이전 스왑 CRC-32 일치)"
+            elif snapshot.is_borealis and snapshot.beam_status and not snapshot.beam_status.fpga_can_sleep:
+                ice40_label = "순정 Valve iCE40 FPGA (TS4631 슬립 불가)"
+            else:
+                ice40_label = "순정 Valve iCE40 FPGA (추정)"
+
+            power_ok = bool(
+                snapshot.is_borealis
+                and aurora_detected
+                and (snapshot.beam_status is None or snapshot.beam_status.mode == "on")
+            )
+
+            if snapshot.is_borealis and aurora_detected:
+                mode = "borealis_aurora"
+                summary = f"{app_label} + {ice40_label}"
+            elif snapshot.is_borealis and not aurora_detected:
+                mode = "borealis_no_aurora"
+                summary = f"{app_label} (주의: Aurora FPGA 미적용 — 절전 꺼짐)"
+            elif not snapshot.is_borealis and not aurora_detected:
+                mode = "stock"
+                summary = "순정 SteamVR 펌웨어 (Stock App + Stock FPGA)"
+            else:
+                mode = "mixed_or_unknown"
+                summary = f"혼합 상태: {app_label} + {ice40_label}"
 
         radio = snapshot.radio_status
-
-        if snapshot.is_borealis and aurora_detected:
-            mode = "borealis_aurora"
-            summary = f"{app_label} + {ice40_label}"
-        elif snapshot.is_borealis and not aurora_detected:
-            mode = "borealis_no_aurora"
-            summary = f"{app_label} (주의: Aurora FPGA 미적용 — 절전 꺼짐)"
-        elif not snapshot.is_borealis and not aurora_detected:
-            mode = "stock"
-            summary = "순정 SteamVR 펌웨어 (Stock App + Stock FPGA)"
-        else:
-            mode = "mixed_or_unknown"
-            summary = f"혼합 상태: {app_label} + {ice40_label}"
-
         if radio.version is not None:
             summary = f"{summary}  [Radio: {radio.short_tag}]"
 

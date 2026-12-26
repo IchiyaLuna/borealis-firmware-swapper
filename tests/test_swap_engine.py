@@ -49,6 +49,7 @@ class _MockDeviceState:
         is_borealis: bool,
         aurora_design: int | None,
         radio_version: int = 1545218876,
+        fpga_version: int = 538,
     ) -> None:
         self.serial = "LHR-99887766"
         self.hwid = hwid
@@ -58,6 +59,7 @@ class _MockDeviceState:
         self.is_borealis = is_borealis
         self.aurora_design = aurora_design
         self.radio_version = radio_version
+        self.fpga_version = fpga_version
         self.steamvr_running = False
         self.extra_device = False  # Adds a non-Watchman Bigscreen Beyond HMD (coexistence allowed)
         self.extra_bootloader = False  # Adds a coexisting 28DE:2301 Bootloader (blocked by Invariant 1/3)
@@ -145,18 +147,27 @@ class _MockWatchmanClient:
         buf[0] = 0x05
         struct.pack_into("<I", buf, 1, 1798049792 if self.state.is_borealis else 1610000000)
         struct.pack_into("<I", buf, 41, self.state.hwid)
-        struct.pack_into("<H", buf, 49, 538)
+        struct.pack_into("<H", buf, 49, self.state.fpga_version)
         vr = parse_version_report(bytes(buf))
+        ident = classify_hwid(self.state.hwid)
+        if ident.profile and ident.profile.requires_unpatched_fpga_for_sleep:
+            can_sleep = (not self.state.aurora_design) and (
+                self.state.fpga_version >= ident.profile.min_sleep_fpga_version
+            )
+            sensor_cnt = ident.profile.sensor_count
+        else:
+            can_sleep = bool(self.state.aurora_design and self.state.aurora_design >= 2)
+            sensor_cnt = ident.profile.sensor_count if ident.profile else 20
         beam = (
             BeamScheduleStatus(
                 mode="on",
                 state="running",
                 motion="still",
                 clock="good",
-                fpga_can_sleep=bool(self.state.aurora_design and self.state.aurora_design >= 2),
+                fpga_can_sleep=can_sleep,
                 sweeps_followed=4,
                 awake_sensors=2.9,
-                total_sensors=20,
+                total_sensors=sensor_cnt,
                 raw_text="",
             )
             if self.state.is_borealis
@@ -166,14 +177,14 @@ class _MockWatchmanClient:
             serial=self.state.serial,
             usb_path="mock://dev0",
             version_report=vr,
-            identity=classify_hwid(self.state.hwid),
+            identity=ident,
             console_info=ConsoleInfoStatus(
                 serial=self.state.serial,
                 hwid=self.state.hwid,
                 app_version=vr.fw_timestamp,
                 git_tag="borealis" if self.state.is_borealis else "valve-stock",
                 radio_version=self.state.radio_version,
-                fpga_version=538,
+                fpga_version=self.state.fpga_version,
             ),
             flash_regions={
                 "application": FlashRegionStatus(
@@ -932,6 +943,107 @@ class TestSwapEngine(unittest.TestCase):
         self.assertTrue(res.success)
         self.assertEqual(res.serial, "LHR-RECOV99")
         self.assertEqual(res.verdict.mode, "borealis_aurora")
+
+    def test_vive_tracker_2_full_swap_v219_to_borealis_v226_and_stock_rollback(self) -> None:
+        """Full roundtrip for VIVE Tracker 2.0: Stock(v2.19) -> Borealis + CB132 v2.26 -> Stock(v2.19)."""
+        root = Path(self._tmp.name)
+        borealis_v2_raw = make_fake_samg55_app_bin(b"Watchman v3 borealis vive2", size=4096)
+        borealis_v2_fw = root / "borealis_vive2.fw"
+        borealis_v2_fw.write_bytes(pack_application_fw(borealis_v2_raw, timestamp_epoch=1798272603))
+        cb132_v226_fw = root / "aurora-vive2.fw"
+        cb132_v226_fw.write_bytes(make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0))
+
+        stock_v2_raw = make_fake_samg55_app_bin(b"HTC stock tracker 2.0", size=4096)
+        stock_v2_fw = root / "watchmanv3_app_20181109_v1541806442.fw"
+        stock_v2_fw.write_bytes(pack_application_fw(stock_v2_raw, timestamp_epoch=1541806442))
+        stock_v219_fw = root / "watchmanv3_fpga_20180123_v2_19.fw"
+        stock_v219_fw.write_bytes(make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0))
+
+        self.store.record_build(
+            board_type="vive_tracker",
+            commit_sha="bcee7b0abc55285e70329fcc818c3b054cdb5446",
+            build_epoch=1798272603,
+            fw_path=borealis_v2_fw,
+            bin_path=root / "v2.bin",
+            app_raw_size=len(borealis_v2_raw),
+            app_raw_crc32=crc32_u32(borealis_v2_raw),
+            fw_sha256="cc" * 32,
+        )
+
+        # Starts on Stock App + factory v2.19 (0x0213 = 531) + Doorman radio
+        state = _MockDeviceState(
+            hwid=0x84020006,
+            app_crc=crc32_u32(stock_v2_raw),
+            is_borealis=False,
+            aurora_design=None,
+            radio_version=0x6A00003F,
+            fpga_version=0x0213,
+        )
+
+        def lwu_runner_v2(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=application" in cmd:
+                state.flashed_targets.append(("application", fw_path))
+                state.app_crc = info.raw_crc32 or 0
+                state.is_borealis = info.is_borealis_app
+            elif "--target=ice40" in cmd:
+                state.flashed_targets.append(("ice40", fw_path))
+                state.aurora_design = info.aurora_design if info.aurora_design > 0 else None
+                state.fpga_version = 0x0213 if "v2_19" in fw_path.name else 0x021A
+                state.ice40_crc = info.file_crc32 ^ 0x55555555
+            state.mode = "ready_app"
+            return 0, "Successfully updated firmware"
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=state.interlock,
+            client_factory=lambda _p, _s: _MockWatchmanClient(state),  # type: ignore[arg-type,return-value]
+            lwu_runner=lwu_runner_v2,
+            sleep_fn=lambda _s: None,
+        )
+
+        # 1) Stock(v2.19) -> Borealis + CB132 v2.26 (app first, then ice40!)
+        logs: list[str] = []
+        res_b = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker",
+                ice40_fw_path=cb132_v226_fw,
+                app_fw_path=borealis_v2_fw,
+                commit_sha="bcee7b0abc55285e70329fcc818c3b054cdb5446",
+                aurora_tag="v0.0.1-fpga",
+            ),
+            log=logs.append,
+        )
+        self.assertTrue(res_b.success)
+        self.assertEqual([t[0] for t in state.flashed_targets], ["application", "ice40"])
+        self.assertEqual(res_b.verdict.mode, "borealis_aurora")
+        self.assertTrue(res_b.verdict.power_saving_active)
+        self.assertEqual(res_b.verdict.radio_kind, "doorman")
+        self.assertEqual(res_b.warnings, ())
+        self.assertTrue(any("TS4231 절전 활성 확인 완료" in m for m in logs))
+        self.assertEqual(self.store.data["devices"][state.serial]["last_ice40_kind"], "valve_sleep")
+
+        # 2) Borealis -> Stock rollback (ice40 v2.19 first, then stock app!)
+        state.flashed_targets.clear()
+        res_s = engine.execute_swap(
+            SwapPlan(
+                target_mode="stock",
+                board_type="vive_tracker",
+                ice40_fw_path=stock_v219_fw,
+                app_fw_path=stock_v2_fw,
+            ),
+            log=logs.append,
+        )
+        self.assertTrue(res_s.success)
+        self.assertEqual([t[0] for t in state.flashed_targets], ["ice40", "application"])
+        self.assertEqual(res_s.verdict.mode, "stock")
+        self.assertFalse(res_s.verdict.power_saving_active)
+        self.assertEqual(res_s.post_snapshot.version_report.fpga_version, 0x0213)
+        self.assertEqual(res_s.verdict.radio_kind, "doorman")
 
 
 if __name__ == "__main__":

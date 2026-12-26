@@ -549,19 +549,139 @@ class TestWatchmanParsersAndVerdict(unittest.TestCase):
         self.assertTrue(snap_spoof_hmd.console_skipped)
         self.assertNotIn(R_TEXT, seen_spoof)
 
-        # 3) Unsupported Watchman v3 HWID (e.g. Vive Tracker 2.0 0x84020006) -> skips console!
-        snap_v2, seen_v2 = _run_light_inspect(
-            0x84020006,
-            {"device_class": "generic_tracker", "model_number": "VIVE Tracker Pro MV"},
+        # 3) Unsupported Watchman v3 HWID (e.g. Tundra Tracker 0xF1000009) -> skips console!
+        snap_tundra, seen_tundra = _run_light_inspect(
+            0xF1000009,
+            {"device_class": "generic_tracker", "model_number": "Tundra Tracker"},
         )
-        self.assertFalse(snap_v2.is_hmd)
-        self.assertFalse(snap_v2.is_swappable)
-        self.assertTrue(snap_v2.console_skipped)
-        self.assertNotIn(R_TEXT, seen_v2)
+        self.assertFalse(snap_tundra.is_hmd)
+        self.assertFalse(snap_tundra.is_swappable)
+        self.assertTrue(snap_tundra.console_skipped)
+        self.assertNotIn(R_TEXT, seen_tundra)
 
         meta = parse_stored_config_metadata(json.dumps({"device_class": "hmd", "model_number": "Beyond"}))
         self.assertEqual(meta.device_class, "hmd")
         self.assertEqual(meta.model_number, "Beyond")
+
+    def test_vive_tracker_2_state_machine_all_six_verdict_cases(self) -> None:
+        """Verifies all 6 VIVE Tracker 2.0 (TS4231) App x FPGA combinations in StateStore."""
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td) / "state.json")
+            store.record_build(
+                board_type="vive_tracker",
+                commit_sha="bcee7b0abc55285e70329fcc818c3b054cdb5446",
+                build_epoch=1798272603,
+                fw_path=Path(td) / "v2_borealis.fw",
+                bin_path=Path(td) / "v2_borealis.bin",
+                app_raw_size=187332,
+                app_raw_crc32=0x6242CECB,
+                fw_sha256="11" * 32,
+            )
+
+            def _make_v2_snap(
+                *,
+                is_borealis: bool,
+                fpga_ver: int,
+                aurora_design_log: int | None,
+                fpga_can_sleep: bool | None,
+            ) -> DeviceSnapshot:
+                buf = bytearray(64)
+                buf[0] = 0x05
+                struct.pack_into("<I", buf, 1, 1798272603 if is_borealis else 1541806442)
+                struct.pack_into("<I", buf, 41, 0x84020006)
+                struct.pack_into("<H", buf, 49, fpga_ver)
+                vr = parse_version_report(bytes(buf))
+                app_crc = 0x6242CECB if is_borealis else 0x815357BB
+                info_txt = (
+                    f"S/N: LHR-V2TEST01\nHWID: 0x84020006 (Tracker)\n"
+                    f"App ver: 0x1 1 / 2026 git: {'borealis' if is_borealis else 'c76f6726'}\n"
+                    f"Radio ver: 0x6a00003f 1778384959\n"
+                    f"FPGA ver: 0x{fpga_ver:x} {fpga_ver}\n"
+                )
+                flash_txt = (
+                    f"[  ice40_image ]: 0x00444000 - 0x00457fff ( 77330 of  81920 bytes used) CRC: 0x434D357C v1\n"
+                    f"[  application ]: 0x00412000 - 0x00443fff (187332 of 204800 bytes used) CRC: 0x{app_crc:08X} v1\n"
+                )
+                beam = None
+                if is_borealis and fpga_can_sleep is not None:
+                    beam_txt = (
+                        "SS-beams: on, running, still, clock good\n"
+                        + ("" if fpga_can_sleep else "SS-beams: the FPGA's design cannot put sensors to sleep\n")
+                        + "SS-beams: 4 sweeps followed, 2.5 of 22 sensors awake\n"
+                    )
+                    beam = parse_beam_schedule(beam_txt)
+                return DeviceSnapshot(
+                    serial="LHR-V2TEST01",
+                    usb_path="mock",
+                    version_report=vr,
+                    identity=classify_hwid(0x84020006),
+                    console_info=parse_console_info(info_txt),
+                    flash_regions=parse_flash_info(flash_txt),
+                    aurora_design_log=aurora_design_log,
+                    beam_status=beam,
+                    battery=None,
+                )
+
+            # Case 1: Borealis + unpatched v2.26 (0x021A >= 0x0218) -> active sleep (`borealis_aurora`)
+            v1 = store.resolve_installed_status(
+                _make_v2_snap(is_borealis=True, fpga_ver=0x021A, aurora_design_log=None, fpga_can_sleep=True)
+            )
+            self.assertEqual(v1.mode, "borealis_aurora")
+            self.assertTrue(v1.power_saving_active)
+            self.assertIn("v2.26", v1.ice40_label)
+            self.assertIn("TS4231 절전 활성", v1.ice40_label)
+            self.assertEqual(v1.installed_short_sha, "bcee7b0")
+
+            # Record previous Borealis swap for this serial to prove Stock + v2.26 NEVER becomes mixed_or_unknown!
+            store.record_device_swap(
+                serial="LHR-V2TEST01",
+                board_type="vive_tracker",
+                target_mode="borealis",
+                app_crc32=0x6242CECB,
+                ice40_flash_crc32=0x434D357C,
+                app_fw_sha256="aa" * 32,
+                ice40_fw_sha256="bb" * 32,
+            )
+            self.assertEqual(store.data["devices"]["LHR-V2TEST01"]["last_ice40_kind"], "valve_sleep")
+
+            # Case 2: Borealis + factory v2.19 (0x0213 < 0x0218) -> warning (`borealis_no_aurora`)
+            v2 = store.resolve_installed_status(
+                _make_v2_snap(is_borealis=True, fpga_ver=0x0213, aurora_design_log=None, fpga_can_sleep=False)
+            )
+            self.assertEqual(v2.mode, "borealis_no_aurora")
+            self.assertFalse(v2.power_saving_active)
+            self.assertIn("v2.19", v2.ice40_label)
+
+            # Case 3: Borealis + wrongly flashed BRLS design=2 -> warning (`borealis_no_aurora`)
+            v3 = store.resolve_installed_status(
+                _make_v2_snap(is_borealis=True, fpga_ver=0x021A, aurora_design_log=2, fpga_can_sleep=False)
+            )
+            self.assertEqual(v3.mode, "borealis_no_aurora")
+            self.assertFalse(v3.power_saving_active)
+            self.assertIn("design v2", v3.ice40_label)
+
+            # Case 4: Stock App + factory v2.19 (0x0213) -> `stock`
+            v4 = store.resolve_installed_status(
+                _make_v2_snap(is_borealis=False, fpga_ver=0x0213, aurora_design_log=None, fpga_can_sleep=None)
+            )
+            self.assertEqual(v4.mode, "stock")
+            self.assertFalse(v4.power_saving_active)
+            self.assertIn("v2.19", v4.ice40_label)
+
+            # Case 5: Stock App + unpatched Valve CB132 v2.26 (0x021A) -> `stock` (NOT mixed_or_unknown!)
+            v5 = store.resolve_installed_status(
+                _make_v2_snap(is_borealis=False, fpga_ver=0x021A, aurora_design_log=None, fpga_can_sleep=None)
+            )
+            self.assertEqual(v5.mode, "stock")
+            self.assertFalse(v5.power_saving_active)
+            self.assertIn("v2.26", v5.ice40_label)
+
+            # Case 6: Stock App + patched BRLS design=2 -> `mixed_or_unknown`
+            v6 = store.resolve_installed_status(
+                _make_v2_snap(is_borealis=False, fpga_ver=0x021A, aurora_design_log=2, fpga_can_sleep=None)
+            )
+            self.assertEqual(v6.mode, "mixed_or_unknown")
+            self.assertFalse(v6.power_saving_active)
 
     def test_watchman_client_cooperative_cancel_aborts_immediately(self) -> None:
         cancel = threading.Event()
