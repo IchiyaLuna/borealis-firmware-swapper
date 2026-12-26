@@ -350,10 +350,12 @@ class TestAppUpdater(unittest.TestCase):
             self.assertIn("[int]$ParentPid", text)
             self.assertIn("[string]$LogFile", text)
             self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", text)
-            self.assertIn("Get-FileHash", text)
+            self.assertIn("System.Security.Cryptography.SHA256", text)
             self.assertIn("[System.IO.File]::Move", text)
-            # PowerShell 5.1 rejects `Split-Path -LiteralPath ... -Parent` with ParameterBindingException!
+            # PowerShell 5.1 rejects `Split-Path -LiteralPath ... -Parent` and fails on `Get-FileHash`
+            # when `PSModulePath` is altered by pwsh 7 or third-party launchers!
             self.assertNotIn("Split-Path -LiteralPath", text)
+            self.assertNotIn("Get-FileHash", text)
             self.assertIn("[System.IO.Path]::GetDirectoryName($TargetExe)", text)
 
             old_bak = Path(f"{fake_target}.old")

@@ -85,9 +85,21 @@ $ErrorActionPreference = "Stop"
 function Write-UpdateLog([string]$Message) {
     if (-not $LogFile) { return }
     try {
-        $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
+        $ts = [DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss.fff")
         [System.IO.File]::AppendAllText($LogFile, "[$ts] $Message`r`n", (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
+}
+
+function Get-Sha256Hex([string]$FilePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $hashBytes = $sha.ComputeHash($fs)
+        return ([System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant())
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
 }
 
 if ($LogFile) {
@@ -119,27 +131,29 @@ try {
 
     $pidList = @($waitPids)
     Write-UpdateLog ("Waiting for process exit: PIDs=" + ($pidList -join ","))
-    $deadline = (Get-Date).AddSeconds(30)
-    while ((Get-Date) -lt $deadline) {
+    $deadline = [DateTime]::Now.AddSeconds(30)
+    while ([DateTime]::Now -lt $deadline) {
         $anyAlive = $false
         foreach ($wpid in $pidList) {
-            $proc = Get-Process -Id $wpid -ErrorAction SilentlyContinue
-            if ($null -ne $proc) {
-                $anyAlive = $true
-                break
-            }
+            try {
+                $proc = [System.Diagnostics.Process]::GetProcessById($wpid)
+                if ($null -ne $proc -and -not $proc.HasExited) {
+                    $anyAlive = $true
+                    break
+                }
+            } catch {}
         }
         if (-not $anyAlive) { break }
-        Start-Sleep -Milliseconds 250
+        [System.Threading.Thread]::Sleep(250)
     }
-    Start-Sleep -Milliseconds 450
+    [System.Threading.Thread]::Sleep(450)
 
     # 2) Re-verify SHA-256 of staged EXE before touching TargetExe
     if (-not [System.IO.File]::Exists($StagedExe)) {
         Write-UpdateLog "ERROR exit=10: StagedExe missing: $StagedExe"
         exit 10
     }
-    $actual = (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = Get-Sha256Hex $StagedExe
     if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
         Write-UpdateLog "ERROR exit=11: StagedExe SHA-256 mismatch (actual=$actual)"
         exit 11
@@ -152,7 +166,7 @@ try {
     # 3) Copy staged EXE into target directory (same volume for atomic rename)
     #    Use .NET [System.IO.File] to avoid PS 5.1 wildcard/parameter-set quirks on [] paths.
     [System.IO.File]::Copy($StagedExe, $newTmp, $true)
-    $copied = (Get-FileHash -LiteralPath $newTmp -Algorithm SHA256).Hash.ToLowerInvariant()
+    $copied = Get-Sha256Hex $newTmp
     if ($copied -ne $ExpectedSha256.ToLowerInvariant()) {
         try { [System.IO.File]::Delete($newTmp) } catch {}
         Write-UpdateLog "ERROR exit=12: Copied EXE SHA-256 mismatch (copied=$copied)"
@@ -182,7 +196,7 @@ try {
             }
         } catch {
             $lastSwapErr = $_.Exception.Message
-            Start-Sleep -Milliseconds 350
+            [System.Threading.Thread]::Sleep(350)
         }
     }
 
@@ -194,19 +208,25 @@ try {
     Write-UpdateLog "Atomic EXE swap succeeded."
 
     # 5) Defensive PyInstaller 6.x environment reset right before launching the new EXE
-    $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+    [System.Environment]::SetEnvironmentVariable("PYINSTALLER_RESET_ENVIRONMENT", "1", "Process")
     foreach ($pyiKey in @("_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_ARCHIVE_FILE", "_PYI_SPLASH_IPC", "_MEIPASS2")) {
-        Remove-Item -Path ("Env:" + $pyiKey) -ErrorAction SilentlyContinue
+        [System.Environment]::SetEnvironmentVariable($pyiKey, $null, "Process")
     }
-    Get-ChildItem Env: -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "_PYI_*" } | ForEach-Object {
-        Remove-Item -Path ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+    foreach ($entry in [System.Environment]::GetEnvironmentVariables("Process").GetEnumerator()) {
+        if ([string]$entry.Key -like "_PYI_*") {
+            [System.Environment]::SetEnvironmentVariable([string]$entry.Key, $null, "Process")
+        }
     }
 
     Write-UpdateLog "Launching updated EXE: $TargetExe"
-    Start-Process -FilePath $TargetExe -WorkingDirectory $targetDir
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $TargetExe
+    $psi.WorkingDirectory = $targetDir
+    $psi.UseShellExecute = $false
+    [void][System.Diagnostics.Process]::Start($psi)
 
     # 6) Best-effort cleanup of backup, staged EXE, and this script (retain recent apply_update.log)
-    Start-Sleep -Milliseconds 1500
+    [System.Threading.Thread]::Sleep(1500)
     try { if ([System.IO.File]::Exists($oldBak)) { [System.IO.File]::Delete($oldBak) } } catch {}
     try { if ([System.IO.File]::Exists($StagedExe)) { [System.IO.File]::Delete($StagedExe) } } catch {}
     try { if ([System.IO.File]::Exists($PSCommandPath)) { [System.IO.File]::Delete($PSCommandPath) } } catch {}
