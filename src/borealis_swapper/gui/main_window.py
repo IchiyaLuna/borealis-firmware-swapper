@@ -61,6 +61,7 @@ from borealis_swapper.gui.dialogs.update_details_dialog import UpdateDetailsDial
 from borealis_swapper.gui.viewmodels import (
     ScannedDeviceEntry,
     ScanOutcome,
+    apply_swap_result_to_scan_outcome,
     build_device_card_models,
     build_other_vr_items,
     build_safety_banner_model,
@@ -122,6 +123,8 @@ class MainWindow(QMainWindow):
         self.busy = False
         self._in_modal_action = False
         self._restarting_for_update = False
+        self._scan_in_flight_force = False
+        self._pending_force_scan = False
 
         self._scan_worker: DeviceScanWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
@@ -290,6 +293,7 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         self._switch_tab(_PAGE_HOME)
+        self._render_home()
         self.trigger_scan(force_inspect=True)
 
     def _flash_another_device(self) -> None:
@@ -309,6 +313,7 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         self._switch_tab(_PAGE_ADVANCED)
+        self._render_home()
         self.trigger_scan(force_inspect=True)
 
     # ------------------------------------------------------------------ Busy & Window Safety Lock
@@ -347,6 +352,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._restarting_for_update:
             self._stop_and_wait_scan()
+            if self._app_update_worker is not None and self._app_update_worker.isRunning():
+                self._app_update_worker.wait(2000)
             if self._update_check_worker is not None and self._update_check_worker.isRunning():
                 self._update_check_worker.wait(2000)
             set_prevent_system_sleep(False)
@@ -464,7 +471,14 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         if self._scan_worker is not None and self._scan_worker.isRunning():
+            # Never drop an explicit forced refresh if a cached poll scan is currently in flight
+            if force_inspect and not self._scan_in_flight_force:
+                self._pending_force_scan = True
             return
+        self._scan_in_flight_force = force_inspect
+        self._pending_force_scan = False
+        if force_inspect:
+            self.btn_refresh.setText("스캔 중...")
         cache = {} if force_inspect else dict(self._cached_snapshots)
         self._scan_worker = DeviceScanWorker(
             self.store,
@@ -475,7 +489,10 @@ class MainWindow(QMainWindow):
         self._scan_worker.start()
 
     def _on_scan_finished(self, outcome: ScanOutcome) -> None:
+        self._scan_in_flight_force = False
+        self.btn_refresh.setText("새로고침")
         if self.busy:
+            self._pending_force_scan = False
             return
         self.last_scan = outcome
         self._cached_snapshots = {
@@ -495,6 +512,9 @@ class MainWindow(QMainWindow):
                 self.advanced_view.set_selected_board_type(entry.detected_board_type)
                 self._refresh_advanced_stock_labels()
         self._render_home()
+        if self._pending_force_scan:
+            self._pending_force_scan = False
+            self.trigger_scan(force_inspect=True)
 
     # ------------------------------------------------------------------ SteamVR & Stock
     def _refresh_steamvr_and_stock(self) -> None:
@@ -695,6 +715,7 @@ class MainWindow(QMainWindow):
     def _open_update_details(self, *, initial_tab: int = 0) -> None:
         if self.busy or self._in_modal_action:
             return
+        install_requested = False
         self._in_modal_action = True
         try:
             dlg = UpdateDetailsDialog(
@@ -704,11 +725,14 @@ class MainWindow(QMainWindow):
                 local_aurora=self.store.get_aurora_info(),
                 app_status=self.app_update_status,
                 initial_tab=initial_tab,
-                on_install_app=self._start_app_update_or_open_releases,
             )
             dlg.exec()
+            install_requested = dlg.install_requested
         finally:
             self._in_modal_action = False
+
+        if install_requested:
+            self._start_app_update_or_open_releases()
 
     def _start_app_update_or_open_releases(self) -> None:
         if self.busy or self._in_modal_action:
@@ -781,6 +805,8 @@ class MainWindow(QMainWindow):
             return
 
         self._restarting_for_update = True
+        if self._app_update_worker is not None and self._app_update_worker.isRunning():
+            self._app_update_worker.wait(2000)
         set_windows_close_enabled(int(self.winId()), True)
         set_prevent_system_sleep(False)
         QApplication.quit()
@@ -1204,8 +1230,19 @@ class MainWindow(QMainWindow):
         )
 
     def _on_swap_succeeded(self, res: SwapResult) -> None:
-        # Invalidate cached snapshot for swapped device so next scan reflects fresh telemetry
+        # Immediately reflect the verified post-swap snapshot/verdict in `last_scan` BEFORE
+        # re-rendering Home/Advanced so returning to Home never shows stale pre-flash badges.
+        updated_outcome, updated_key = apply_swap_result_to_scan_outcome(
+            self.last_scan,
+            res,
+            completed_device_key=self._last_completed_device_key,
+        )
+        self.last_scan = updated_outcome
+        self._last_completed_device_key = updated_key
+        self._selected_device_key = updated_key
+        # Clear cached snapshots so the background forced scan fetches fresh live telemetry too
         self._cached_snapshots.clear()
+
         radio_str = (
             f"라디오 유지 확인: {res.verdict.radio_label}"
             if res.verdict.radio_kind != "unknown"

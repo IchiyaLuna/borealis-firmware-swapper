@@ -71,6 +71,88 @@ class TestGuiQtSmoke(unittest.TestCase):
                 win._stop_and_wait_scan()
                 win.close()
 
+    def test_update_details_dialog_install_button_runs_after_modal_flag_released(self) -> None:
+        from unittest.mock import patch
+
+        from borealis_swapper.config import AppPaths
+        from borealis_swapper.core.app_updater import AppReleaseInfo, AppUpdateStatus
+        from borealis_swapper.gui.dialogs.update_details_dialog import UpdateDetailsDialog
+        from borealis_swapper.gui.main_window import MainWindow
+
+        rel = AppReleaseInfo(
+            tag_name="v2.0.1",
+            version="2.0.1",
+            title="Release v2.0.1",
+            body="Bugfix release",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v2.0.1",
+            published_at="2026-12-26T10:00:00Z",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v2.0.1/BorealisSwapper.exe",
+            exe_size=123456,
+            exe_api_sha256="a" * 64,
+            checksum_download_url=None,
+        )
+        status = AppUpdateStatus(
+            current_version="2.0.0",
+            latest_release=rel,
+            update_available=True,
+            can_self_install=True,
+            self_install_block_reason="",
+            checked_at=1798050000,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = AppPaths(root=Path(td))
+            paths.ensure_dirs()
+            win = MainWindow(paths=paths)
+            try:
+                win._poll_timer.stop()
+                win._stop_and_wait_scan()
+                win.app_update_status = status
+
+                observed: list[tuple[bool, bool]] = []
+
+                def fake_exec(dlg_self: UpdateDetailsDialog) -> int:
+                    # Simulate user clicking "지금 업데이트 설치" while inside modal exec()
+                    self.assertTrue(win._in_modal_action)
+                    self.assertIsNotNone(dlg_self.btn_install)
+                    assert dlg_self.btn_install is not None
+                    dlg_self.btn_install.click()
+                    return int(UpdateDetailsDialog.DialogCode.Accepted)
+
+                def spy_start_install() -> None:
+                    observed.append((win.busy, win._in_modal_action))
+
+                with (
+                    patch.object(UpdateDetailsDialog, "exec", fake_exec),
+                    patch.object(win, "_start_app_update_or_open_releases", side_effect=spy_start_install),
+                ):
+                    win._open_update_details(initial_tab=1)
+
+                # Must be invoked exactly once AFTER `_in_modal_action` was reset to False!
+                self.assertEqual(observed, [(False, False)])
+                self.assertFalse(win._in_modal_action)
+
+                # Closing without clicking install must NOT trigger installation
+                observed.clear()
+
+                def fake_exec_close(dlg_self: UpdateDetailsDialog) -> int:
+                    self.assertFalse(dlg_self.install_requested)
+                    return int(UpdateDetailsDialog.DialogCode.Accepted)
+
+                with (
+                    patch.object(UpdateDetailsDialog, "exec", fake_exec_close),
+                    patch.object(win, "_start_app_update_or_open_releases", side_effect=spy_start_install),
+                ):
+                    win._open_update_details(initial_tab=1)
+
+                self.assertEqual(observed, [])
+                self.assertFalse(win._in_modal_action)
+            finally:
+                win._stop_and_wait_scan()
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,10 @@ from borealis_swapper.core.device_db import ALL_PROFILES
 from borealis_swapper.core.github_sync import UpstreamUpdateStatus
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation, StockFirmwareSelection
+from borealis_swapper.core.swap_engine import SwapResult
 from borealis_swapper.core.usb_scanner import (
+    VALVE_VID,
+    WATCHMAN_V3_APP_PID,
     InterlockReport,
     UsbSteamVrDevice,
     classify_other_vr_role,
@@ -197,6 +200,151 @@ def pick_default_selected_device_key(
         if e.is_swappable:
             return e.device_key
     return None
+
+
+def apply_swap_result_to_scan_outcome(
+    outcome: ScanOutcome | None,
+    result: SwapResult,
+    *,
+    completed_device_key: str | None = None,
+) -> tuple[ScanOutcome | None, str]:
+    """Immediately patch `last_scan` with the verified post-swap snapshot and verdict.
+
+    Eliminates stale pre-flash device cards when returning to Home right after a swap
+    (including Bootloader 28DE:2301 -> 28DE:2300 recovery transitions and unlocking any
+    coexisting 28DE:2300 cards). Returns `(updated_outcome, updated_device_key)`.
+    """
+    post_snap = result.post_snapshot
+    new_device_key = f"28de:2300:{result.serial}"
+    if outcome is None:
+        return None, new_device_key
+
+    matched_idx: int | None = None
+    was_bootloader_recovery = False
+    for idx, entry in enumerate(outcome.device_entries):
+        if completed_device_key and entry.device_key == completed_device_key:
+            matched_idx = idx
+            was_bootloader_recovery = entry.is_bootloader
+            break
+    if matched_idx is None:
+        for idx, entry in enumerate(outcome.device_entries):
+            if entry.serial == result.serial:
+                matched_idx = idx
+                was_bootloader_recovery = entry.is_bootloader
+                break
+
+    if matched_idx is None:
+        return outcome, completed_device_key or new_device_key
+
+    old_entry = outcome.device_entries[matched_idx]
+    eff_path = post_snap.usb_path or old_entry.usb_device.primary_path
+    if old_entry.is_bootloader:
+        updated_usb = UsbSteamVrDevice(
+            device_key=new_device_key,
+            vid=VALVE_VID,
+            pid=WATCHMAN_V3_APP_PID,
+            serial=result.serial,
+            product_string=old_entry.usb_device.product_string or "Watchman",
+            manufacturer_string=old_entry.usb_device.manufacturer_string or "Valve",
+            primary_path=eff_path,
+            interface_paths=((0, eff_path),),
+            kind="watchman_v3_app",
+        )
+    else:
+        new_device_key = old_entry.device_key
+        updated_usb = UsbSteamVrDevice(
+            device_key=old_entry.device_key,
+            vid=old_entry.usb_device.vid,
+            pid=old_entry.usb_device.pid,
+            serial=result.serial,
+            product_string=old_entry.usb_device.product_string,
+            manufacturer_string=old_entry.usb_device.manufacturer_string,
+            primary_path=eff_path,
+            interface_paths=old_entry.usb_device.interface_paths,
+            kind="watchman_v3_app",
+        )
+
+    updated_entry = ScannedDeviceEntry(
+        usb_device=updated_usb,
+        snapshot=post_snap,
+        verdict=result.verdict,
+        inspect_error=None,
+        is_hmd_locked=False,
+        is_unsupported_locked=False,
+        is_swappable=True,
+        lock_reason="",
+        display_name=post_snap.friendly_name,
+        known_bootloader_board=None,
+    )
+
+    new_entries: list[ScannedDeviceEntry] = []
+    for idx, entry in enumerate(outcome.device_entries):
+        if idx == matched_idx:
+            new_entries.append(updated_entry)
+        elif (
+            was_bootloader_recovery
+            and not entry.is_hmd_locked
+            and not entry.is_unsupported_locked
+            and not entry.is_bootloader
+            and entry.snapshot is not None
+            and entry.snapshot.is_swappable
+            and "Bootloader" in entry.lock_reason
+        ):
+            new_entries.append(
+                ScannedDeviceEntry(
+                    usb_device=entry.usb_device,
+                    snapshot=entry.snapshot,
+                    verdict=entry.verdict,
+                    inspect_error=entry.inspect_error,
+                    is_hmd_locked=False,
+                    is_unsupported_locked=False,
+                    is_swappable=True,
+                    lock_reason="",
+                    display_name=entry.display_name,
+                    known_bootloader_board=entry.known_bootloader_board,
+                )
+            )
+        else:
+            new_entries.append(entry)
+
+    updated_v3 = tuple(e.usb_device for e in new_entries)
+    updated_all = updated_v3 + outcome.other_vr_devices
+    updated_apps = tuple(d for d in updated_v3 if d.kind == "watchman_v3_app")
+    updated_bls = tuple(d for d in updated_v3 if d.kind == "watchman_v3_bootloader")
+    if not outcome.interlock.safe_for_flash:
+        safe_mode = outcome.interlock.safe_mode
+    elif len(updated_v3) > 1:
+        safe_mode = "ready_multi"
+    elif len(updated_apps) == 1:
+        safe_mode = "ready_app"
+    else:
+        safe_mode = "ready_bootloader"
+
+    updated_interlock = InterlockReport(
+        devices=updated_all,
+        steamvr_running=outcome.interlock.steamvr_running,
+        steamvr_processes=outcome.interlock.steamvr_processes,
+        safe_for_flash=outcome.interlock.safe_for_flash,
+        safe_mode=safe_mode,
+        target_device=updated_v3[0] if len(updated_v3) == 1 else None,
+        block_reasons=outcome.interlock.block_reasons,
+        watchman_v3_devices=updated_v3,
+        other_vr_devices=outcome.other_vr_devices,
+        app_devices=updated_apps,
+        bootloader_devices=updated_bls,
+        process_check_failed=outcome.interlock.process_check_failed,
+    )
+    first_entry = new_entries[0] if len(new_entries) == 1 else None
+    updated_outcome = ScanOutcome(
+        interlock=updated_interlock,
+        device_entries=tuple(new_entries),
+        other_vr_devices=outcome.other_vr_devices,
+        scanned_at=outcome.scanned_at,
+        snapshot=first_entry.snapshot if first_entry else None,
+        verdict=first_entry.verdict if first_entry else None,
+        inspect_error=first_entry.inspect_error if first_entry else None,
+    )
+    return updated_outcome, new_device_key
 
 
 def build_safety_banner_model(outcome: ScanOutcome | None) -> SafetyBannerModel:

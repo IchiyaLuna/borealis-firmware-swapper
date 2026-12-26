@@ -203,6 +203,9 @@ class UpdateDetailsDialog(QDialog):
         on_install_app: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
+        self.install_requested = False
+        self.btn_install: QPushButton | None = None
+        self._on_install_app = on_install_app
         self.setWindowTitle("업데이트 상세 및 변경 내역")
         self.resize(700, 520)
 
@@ -250,15 +253,16 @@ class UpdateDetailsDialog(QDialog):
         app_btns.addWidget(btn_open_rel)
         app_btns.addStretch(1)
 
-        if app_status and app_status.update_available and app_status.can_self_install and on_install_app:
+        if app_status and app_status.update_available and app_status.can_self_install:
             btn_install = QPushButton("지금 업데이트 설치")
             btn_install.setObjectName("PrimaryButton")
 
             def _trigger() -> None:
+                self.install_requested = True
                 self.accept()
-                on_install_app()
 
             btn_install.clicked.connect(_trigger)
+            self.btn_install = btn_install
             app_btns.addWidget(btn_install)
 
         app_lay.addLayout(app_btns)

@@ -12,11 +12,14 @@ from unittest.mock import patch
 from borealis_swapper.core.app_updater import (
     AppReleaseInfo,
     AppUpdateError,
+    StagedAppUpdate,
+    build_clean_updater_env,
     check_app_update,
     cleanup_stale_update_artifacts,
     download_and_verify_app_update,
     evaluate_self_install_capability,
     is_newer_version,
+    launch_windows_self_update,
     parse_semver,
     parse_sha256sums,
     write_windows_updater_script,
@@ -341,6 +344,9 @@ class TestAppUpdater(unittest.TestCase):
             self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
             text = raw.decode("utf-8-sig")
             self.assertIn("[int]$OldPid", text)
+            self.assertIn("[int]$ParentPid", text)
+            self.assertIn("[string]$LogFile", text)
+            self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", text)
             self.assertIn("Get-FileHash", text)
             self.assertIn("Move-Item", text)
 
@@ -353,6 +359,122 @@ class TestAppUpdater(unittest.TestCase):
             self.assertFalse(old_bak.exists())
             self.assertFalse(new_tmp.exists())
             self.assertTrue(fake_target.exists())
+
+    def test_launch_windows_self_update_sanitizes_pyinstaller_env_flags_and_passes_parent_and_log(
+        self,
+    ) -> None:
+        # 1) Direct test of `build_clean_updater_env` against PyInstaller 6.x --onefile vars & _MEI paths
+        old_mei = r"C:\Users\tester\AppData\Local\Temp\_MEI99999"
+        dirty_env = {
+            "SYSTEMROOT": r"C:\Windows",
+            "PATH": rf"{old_mei};{old_mei}\PySide6;C:\Windows\System32;C:\Tools",
+            "QT_PLUGIN_PATH": rf"{old_mei}\PySide6\plugins",
+            "QML2_IMPORT_PATH": rf"{old_mei}\PySide6\qml;C:\Shared\qml",
+            "TCL_LIBRARY": rf"{old_mei}\_tcl_data",
+            "_PYI_APPLICATION_HOME_DIR": old_mei,
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_PYI_ARCHIVE_FILE": r"C:\Apps\BorealisSwapper.exe",
+            "_PYI_SPLASH_IPC": "12345",
+            "_PYI_CUSTOM_INTERNAL": "abc",
+            "_MEIPASS2": old_mei,
+        }
+        cleaned = build_clean_updater_env(dirty_env, meipass=old_mei)
+        self.assertEqual(cleaned["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        for forbidden in (
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_SPLASH_IPC",
+            "_PYI_CUSTOM_INTERNAL",
+            "_MEIPASS2",
+            "QT_PLUGIN_PATH",
+            "TCL_LIBRARY",
+        ):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertEqual(cleaned["PATH"], r"C:\Windows\System32;C:\Tools")
+        self.assertEqual(cleaned["QML2_IMPORT_PATH"], r"C:\Shared\qml")
+        self.assertEqual(cleaned["SYSTEMROOT"], r"C:\Windows")
+
+        # 2) Test `launch_windows_self_update` Popen call (env, flags, ParentPid, LogFile)
+        fake_exe = b"MZ" + b"\x90" * 128
+        exe_sha = _sha256(fake_exe)
+        rel = AppReleaseInfo(
+            tag_name="v2.0.1",
+            version="2.0.1",
+            title="Release v2.0.1",
+            body="",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v2.0.1",
+            published_at="",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v2.0.1/BorealisSwapper.exe",
+            exe_size=len(fake_exe),
+            exe_api_sha256=exe_sha,
+            checksum_download_url=None,
+        )
+        captured: dict[str, object] = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = dict(kwargs)
+            return object()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            upd_dir = root / "updates"
+            upd_dir.mkdir()
+            target_exe = root / "BorealisSwapper.exe"
+            staged_exe = upd_dir / "BorealisSwapper-v2.0.1.exe"
+            target_exe.write_bytes(b"MZold")
+            staged_exe.write_bytes(fake_exe)
+            staged = StagedAppUpdate(release=rel, staged_exe_path=staged_exe, sha256=exe_sha)
+
+            det_flag = 0x00000008
+            new_grp_flag = 0x00000200
+            no_win_flag = 0x08000000
+            with (
+                patch("borealis_swapper.core.app_updater.sys.platform", "win32"),
+                patch("borealis_swapper.core.app_updater.sys._MEIPASS", old_mei, create=True),
+                patch.dict("borealis_swapper.core.app_updater.os.environ", dirty_env, clear=True),
+                patch("borealis_swapper.core.app_updater._resolve_powershell_exe", return_value="powershell.exe"),
+                patch("borealis_swapper.core.app_updater._find_same_exe_parent_pid", return_value=4242),
+                patch("borealis_swapper.core.app_updater.subprocess.DETACHED_PROCESS", det_flag, create=True),
+                patch("borealis_swapper.core.app_updater.subprocess.CREATE_NEW_PROCESS_GROUP", new_grp_flag, create=True),
+                patch("borealis_swapper.core.app_updater.subprocess.CREATE_NO_WINDOW", no_win_flag, create=True),
+                patch("borealis_swapper.core.app_updater.subprocess.Popen", side_effect=fake_popen),
+            ):
+                launch_windows_self_update(
+                    staged,
+                    updates_dir=upd_dir,
+                    target_exe=target_exe,
+                    current_pid=9876,
+                )
+
+        cmd = captured["cmd"]
+        kwargs = captured["kwargs"]
+        assert isinstance(cmd, list) and isinstance(kwargs, dict)
+
+        # Verify ParentPid & LogFile args passed
+        self.assertIn("-OldPid", cmd)
+        self.assertEqual(cmd[cmd.index("-OldPid") + 1], "9876")
+        self.assertIn("-ParentPid", cmd)
+        self.assertEqual(cmd[cmd.index("-ParentPid") + 1], "4242")
+        self.assertIn("-LogFile", cmd)
+        self.assertTrue(cmd[cmd.index("-LogFile") + 1].endswith("apply_update.log"))
+
+        # Verify creationflags uses CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (NEVER DETACHED_PROCESS!)
+        flags = int(kwargs["creationflags"])
+        self.assertEqual(flags, new_grp_flag | no_win_flag)
+        self.assertEqual(flags & det_flag, 0)
+
+        # Verify sanitized child env passed to Popen
+        env = kwargs["env"]
+        assert isinstance(env, dict)
+        self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", env)
+        self.assertNotIn("_PYI_PARENT_PROCESS_LEVEL", env)
+        self.assertNotIn("_MEIPASS2", env)
+        self.assertNotIn(old_mei, env["PATH"])
 
 
 if __name__ == "__main__":

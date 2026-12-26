@@ -14,6 +14,7 @@ from borealis_swapper.core.device_db import classify_hwid
 from borealis_swapper.core.github_sync import RemoteCommitInfo, UpstreamUpdateStatus
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation, StockFirmwareSelection
+from borealis_swapper.core.swap_engine import SwapResult
 from borealis_swapper.core.usb_scanner import (
     DOORMAN_DONGLE_PID,
     DOORMAN_VID,
@@ -34,6 +35,7 @@ from borealis_swapper.core.watchman_hid import (
 from borealis_swapper.gui.viewmodels import (
     ScannedDeviceEntry,
     ScanOutcome,
+    apply_swap_result_to_scan_outcome,
     build_device_card_models,
     build_other_vr_items,
     build_safety_banner_model,
@@ -344,8 +346,10 @@ class TestGuiViewModels(unittest.TestCase):
         self.assertTrue(p1 < p3_0 < p3_50 < p3_100 <= p4_50 < p6 <= 99)
 
     def test_v2_version_and_modular_gui_files_compile_and_match_spec(self) -> None:
-        self.assertEqual(__version__, "2.0.0")
+        self.assertTrue(__version__.startswith("2."))
         repo_root = Path(__file__).resolve().parents[1]
+        pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn(f'version = "{__version__}"', pyproject_text)
         spec_text = (repo_root / "borealis_swapper.spec").read_text(encoding="utf-8")
         expected_gui_modules = [
             "src/borealis_swapper/gui/theme.py",
@@ -371,6 +375,97 @@ class TestGuiViewModels(unittest.TestCase):
         self.assertIn("borealis_swapper.gui.views.progress_view", spec_text)
         self.assertIn("borealis_swapper.gui.views.advanced_view", spec_text)
         self.assertTrue(resource_path("assets/borealis_swapper.ico").is_file())
+
+    def test_apply_swap_result_immediately_refreshes_home_cards_and_bootloader_recovery(self) -> None:
+        # 1) Normal app swap: Stock -> Borealis + Aurora updates target card immediately without waiting for rescan
+        pre_snap = _make_snapshot(
+            serial="LHR-SWP01", hwid=0x84020109, is_borealis=False, aurora_design=None
+        )
+        other_snap = _make_snapshot(
+            serial="LHR-OTH02", hwid=0x84020109, is_borealis=False, aurora_design=None
+        )
+        usb1 = UsbSteamVrDevice(
+            "28de:2300:LHR-SWP01", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-SWP01", "Watchman", "Valve",
+            "mock://1", ((0, "mock://1"),), "watchman_v3_app",
+        )
+        usb2 = UsbSteamVrDevice(
+            "28de:2300:LHR-OTH02", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-OTH02", "Watchman", "Valve",
+            "mock://2", ((0, "mock://2"),), "watchman_v3_app",
+        )
+        outcome = ScanOutcome(
+            interlock=InterlockReport((usb1, usb2), False, (), True, "ready_multi", None, ()),
+            device_entries=(
+                ScannedDeviceEntry(usb1, pre_snap, self.store.resolve_installed_status(pre_snap), None, False, False, True, "", pre_snap.friendly_name),
+                ScannedDeviceEntry(usb2, other_snap, self.store.resolve_installed_status(other_snap), None, False, False, True, "", other_snap.friendly_name),
+            ),
+            other_vr_devices=(),
+        )
+        post_snap = _make_snapshot(
+            serial="LHR-SWP01", hwid=0x84020109, is_borealis=True, aurora_design=2
+        )
+        post_verdict = self.store.resolve_installed_status(post_snap)
+        res = SwapResult(
+            success=True,
+            serial="LHR-SWP01",
+            board_type="vive_tracker_ver3",
+            target_mode="borealis",
+            backup_path=None,
+            post_snapshot=post_snap,
+            verdict=post_verdict,
+            warnings=(),
+        )
+        updated, updated_key = apply_swap_result_to_scan_outcome(
+            outcome, res, completed_device_key=usb1.device_key
+        )
+        assert updated is not None
+        self.assertEqual(updated_key, "28de:2300:LHR-SWP01")
+        cards = build_device_card_models(updated, selected_device_key=updated_key, store=self.store, upstream=None)
+        self.assertEqual(cards[0].firmware_badge.text, "Borealis + Aurora 절전 적용")
+        self.assertEqual(cards[0].firmware_badge.tone, "success")
+        self.assertEqual(cards[1].firmware_badge.text, "순정 SteamVR 펌웨어")
+
+        # 2) Bootloader recovery (28DE:2301 -> 28DE:2300) updates key, card, and unlocks coexisting 2300 card!
+        usb_bl = UsbSteamVrDevice(
+            "28de:2301:mock://bl", VALVE_VID, WATCHMAN_V3_BOOTLOADER_PID, "LHR BL", "Watchman BL", "Valve",
+            "mock://bl", ((0, "mock://bl"),), "watchman_v3_bootloader",
+        )
+        bl_outcome = ScanOutcome(
+            interlock=InterlockReport((usb_bl, usb2), False, (), True, "ready_multi", None, ()),
+            device_entries=(
+                ScannedDeviceEntry(usb_bl, None, None, None, False, False, True, "", "Watchman v3 복구 모드"),
+                ScannedDeviceEntry(
+                    usb2, other_snap, self.store.resolve_installed_status(other_snap), None,
+                    False, False, False, "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 복구해야 합니다.",
+                    other_snap.friendly_name,
+                ),
+            ),
+            other_vr_devices=(),
+        )
+        recov_snap = _make_snapshot(
+            serial="LHR-REC99", hwid=0x84020109, is_borealis=True, aurora_design=2
+        )
+        recov_res = SwapResult(
+            success=True,
+            serial="LHR-REC99",
+            board_type="vive_tracker_ver3",
+            target_mode="borealis",
+            backup_path=None,
+            post_snapshot=recov_snap,
+            verdict=self.store.resolve_installed_status(recov_snap),
+            warnings=(),
+        )
+        upd_bl, upd_bl_key = apply_swap_result_to_scan_outcome(
+            bl_outcome, recov_res, completed_device_key=usb_bl.device_key
+        )
+        assert upd_bl is not None
+        self.assertEqual(upd_bl_key, "28de:2300:LHR-REC99")
+        self.assertEqual(len(upd_bl.interlock.bootloader_devices), 0)
+        self.assertEqual(len(upd_bl.interlock.app_devices), 2)
+        self.assertTrue(upd_bl.device_entries[0].is_swappable)
+        self.assertFalse(upd_bl.device_entries[0].is_bootloader)
+        # Coexisting tracker unlocked immediately!
+        self.assertTrue(upd_bl.device_entries[1].is_swappable)
+        self.assertEqual(upd_bl.device_entries[1].lock_reason, "")
 
 
 if __name__ == "__main__":

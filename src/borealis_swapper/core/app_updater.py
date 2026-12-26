@@ -48,80 +48,172 @@ _TRUSTED_GITHUB_HOSTS = frozenset(
     }
 )
 
+_PYINSTALLER_INTERNAL_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_PARENT_PROCESS_LEVEL",
+        "_PYI_ARCHIVE_FILE",
+        "_PYI_SPLASH_IPC",
+        "_MEIPASS2",
+    }
+)
+
+_MEIPASS_PATH_LIST_VARS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "QT_PLUGIN_PATH",
+        "QML2_IMPORT_PATH",
+        "QML_IMPORT_PATH",
+        "QT_QPA_PLATFORM_PLUGIN_PATH",
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+    }
+)
+
 _UPDATER_PS1_TEMPLATE = """\
 param(
     [Parameter(Mandatory=$true)][int]$OldPid,
     [Parameter(Mandatory=$true)][string]$StagedExe,
     [Parameter(Mandatory=$true)][string]$TargetExe,
-    [Parameter(Mandatory=$true)][string]$ExpectedSha256
+    [Parameter(Mandatory=$true)][string]$ExpectedSha256,
+    [int]$ParentPid = 0,
+    [string]$LogFile = ""
 )
 
 $ErrorActionPreference = "Stop"
 
-# 1) Wait for running BorealisSwapper process to exit completely (releases EXE lock & mutex)
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
-    if ($null -eq $proc) { break }
-    Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Milliseconds 450
-
-# 2) Re-verify SHA-256 of staged EXE before touching TargetExe
-if (-not (Test-Path -LiteralPath $StagedExe)) { exit 10 }
-$actual = (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actual -ne $ExpectedSha256.ToLowerInvariant()) { exit 11 }
-
-$targetDir = Split-Path -LiteralPath $TargetExe -Parent
-$newTmp = "$TargetExe.new"
-$oldBak = "$TargetExe.old"
-
-# 3) Copy staged EXE into target directory (same volume for atomic rename)
-Copy-Item -LiteralPath $StagedExe -Destination $newTmp -Force
-$copied = (Get-FileHash -LiteralPath $newTmp -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($copied -ne $ExpectedSha256.ToLowerInvariant()) {
-    Remove-Item -LiteralPath $newTmp -Force -ErrorAction SilentlyContinue
-    exit 12
-}
-
-# 4) Atomic swap with retry loop (handles transient AV/Explorer locks) and automatic rollback
-$swapped = $false
-for ($i = 0; $i -lt 40; $i++) {
+function Write-UpdateLog([string]$Message) {
+    if (-not $LogFile) { return }
     try {
-        if (Test-Path -LiteralPath $oldBak) {
-            Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+        $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
+        Add-Content -LiteralPath $LogFile -Value "[$ts] $Message" -Encoding UTF8 -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+if ($LogFile) {
+    try {
+        Set-Content -LiteralPath $LogFile -Value "" -Encoding UTF8 -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+Write-UpdateLog "Updater started (OldPid=$OldPid, ParentPid=$ParentPid, TargetExe=$TargetExe)"
+
+try {
+    # 1) Wait for BOTH the Python child ($OldPid) AND any PyInstaller --onefile parent bootloader
+    #    holding $TargetExe to exit completely (releases EXE lock, _MEI cleanup & mutex)
+    $waitPids = New-Object System.Collections.Generic.HashSet[int]
+    if ($OldPid -gt 0) { [void]$waitPids.Add($OldPid) }
+    if ($ParentPid -gt 0) { [void]$waitPids.Add($ParentPid) }
+
+    $normTarget = [System.IO.Path]::GetFullPath($TargetExe).ToLowerInvariant()
+    try {
+        $sameExeProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath).ToLowerInvariant() -eq $normTarget)
         }
-        if (Test-Path -LiteralPath $TargetExe) {
-            Move-Item -LiteralPath $TargetExe -Destination $oldBak -Force
-        }
-        try {
-            Move-Item -LiteralPath $newTmp -Destination $TargetExe -Force
-            $swapped = $true
-            break
-        } catch {
-            if ((Test-Path -LiteralPath $oldBak) -and -not (Test-Path -LiteralPath $TargetExe)) {
-                Move-Item -LiteralPath $oldBak -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+        foreach ($p in $sameExeProcs) {
+            if ($p.ProcessId -and ([int]$p.ProcessId -ne $PID)) {
+                [void]$waitPids.Add([int]$p.ProcessId)
             }
-            throw
         }
-    } catch {
-        Start-Sleep -Milliseconds 350
+    } catch {}
+
+    $pidList = @($waitPids)
+    Write-UpdateLog ("Waiting for process exit: PIDs=" + ($pidList -join ","))
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $anyAlive = $false
+        foreach ($wpid in $pidList) {
+            $proc = Get-Process -Id $wpid -ErrorAction SilentlyContinue
+            if ($null -ne $proc) {
+                $anyAlive = $true
+                break
+            }
+        }
+        if (-not $anyAlive) { break }
+        Start-Sleep -Milliseconds 250
     }
+    Start-Sleep -Milliseconds 450
+
+    # 2) Re-verify SHA-256 of staged EXE before touching TargetExe
+    if (-not (Test-Path -LiteralPath $StagedExe)) {
+        Write-UpdateLog "ERROR exit=10: StagedExe missing: $StagedExe"
+        exit 10
+    }
+    $actual = (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+        Write-UpdateLog "ERROR exit=11: StagedExe SHA-256 mismatch (actual=$actual)"
+        exit 11
+    }
+
+    $targetDir = Split-Path -LiteralPath $TargetExe -Parent
+    $newTmp = "$TargetExe.new"
+    $oldBak = "$TargetExe.old"
+
+    # 3) Copy staged EXE into target directory (same volume for atomic rename)
+    Copy-Item -LiteralPath $StagedExe -Destination $newTmp -Force
+    $copied = (Get-FileHash -LiteralPath $newTmp -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($copied -ne $ExpectedSha256.ToLowerInvariant()) {
+        Remove-Item -LiteralPath $newTmp -Force -ErrorAction SilentlyContinue
+        Write-UpdateLog "ERROR exit=12: Copied EXE SHA-256 mismatch (copied=$copied)"
+        exit 12
+    }
+
+    # 4) Atomic swap with retry loop (handles transient AV/Explorer locks) and automatic rollback
+    $swapped = $false
+    $lastSwapErr = ""
+    for ($i = 0; $i -lt 40; $i++) {
+        try {
+            if (Test-Path -LiteralPath $oldBak) {
+                Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $TargetExe) {
+                Move-Item -LiteralPath $TargetExe -Destination $oldBak -Force
+            }
+            try {
+                Move-Item -LiteralPath $newTmp -Destination $TargetExe -Force
+                $swapped = $true
+                break
+            } catch {
+                if ((Test-Path -LiteralPath $oldBak) -and -not (Test-Path -LiteralPath $TargetExe)) {
+                    Move-Item -LiteralPath $oldBak -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            }
+        } catch {
+            $lastSwapErr = $_.Exception.Message
+            Start-Sleep -Milliseconds 350
+        }
+    }
+
+    if (-not $swapped) {
+        Remove-Item -LiteralPath $newTmp -Force -ErrorAction SilentlyContinue
+        Write-UpdateLog "ERROR exit=13: Atomic EXE swap failed after retries: $lastSwapErr"
+        exit 13
+    }
+    Write-UpdateLog "Atomic EXE swap succeeded."
+
+    # 5) Defensive PyInstaller 6.x environment reset right before launching the new EXE
+    $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+    foreach ($pyiKey in @("_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_ARCHIVE_FILE", "_PYI_SPLASH_IPC", "_MEIPASS2")) {
+        Remove-Item -Path ("Env:" + $pyiKey) -ErrorAction SilentlyContinue
+    }
+    Get-ChildItem Env: -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "_PYI_*" } | ForEach-Object {
+        Remove-Item -Path ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+    }
+
+    Write-UpdateLog "Launching updated EXE: $TargetExe"
+    Start-Process -FilePath $TargetExe -WorkingDirectory $targetDir
+
+    # 6) Best-effort cleanup of backup, staged EXE, and this script (retain recent apply_update.log)
+    Start-Sleep -Milliseconds 1500
+    Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    Write-UpdateLog "Updater finished cleanly (exit=0)."
+} catch {
+    Write-UpdateLog ("FATAL exit=99: " + $_.Exception.Message + " | " + $_.ScriptStackTrace)
+    exit 99
 }
-
-if (-not $swapped) {
-    Remove-Item -LiteralPath $newTmp -Force -ErrorAction SilentlyContinue
-    exit 13
-}
-
-# 5) Launch updated executable
-Start-Process -FilePath $TargetExe -WorkingDirectory $targetDir
-
-# 6) Best-effort cleanup of backup, staged EXE, and this script
-Start-Sleep -Milliseconds 1500
-Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
 
 
@@ -557,12 +649,111 @@ def _resolve_powershell_exe() -> str:
     raise AppUpdateError("Windows PowerShell 실행 파일을 찾을 수 없습니다.")
 
 
+def _normalize_path_for_prefix_match(raw: str) -> str:
+    cleaned = raw.strip().strip('"').replace("\\", "/")
+    while cleaned.endswith("/") and len(cleaned) > 1 and not (len(cleaned) == 3 and cleaned[1] == ":"):
+        cleaned = cleaned[:-1]
+    return cleaned.lower()
+
+
+def _is_under_meipass(entry: str, meipass_norm: str) -> bool:
+    if not meipass_norm:
+        return False
+    norm = _normalize_path_for_prefix_match(entry)
+    if not norm:
+        return False
+    return norm == meipass_norm or norm.startswith(meipass_norm + "/")
+
+
+def build_clean_updater_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    meipass: str | Path | None = None,
+) -> dict[str, str]:
+    """Build a sanitized child environment so PyInstaller 6.x `--onefile` restarts cleanly."""
+    src = os.environ if base_env is None else base_env
+    clean: dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if ku in _PYINSTALLER_INTERNAL_ENV_VARS or ku.startswith("_PYI_"):
+            continue
+        clean[k] = v
+
+    clean["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+
+    raw_mei = str(meipass) if meipass is not None else str(getattr(sys, "_MEIPASS", "") or "")
+    mei_norm = _normalize_path_for_prefix_match(raw_mei) if raw_mei else ""
+    if mei_norm:
+        sep = ";" if (sys.platform.startswith("win") or (len(mei_norm) >= 2 and mei_norm[1] == ":")) else os.pathsep
+        for k in list(clean.keys()):
+            ku = k.upper()
+            if ku not in _MEIPASS_PATH_LIST_VARS:
+                continue
+            val = clean[k]
+            parts = [p for p in val.split(sep) if p and not _is_under_meipass(p, mei_norm)]
+            if ku == "PATH":
+                clean[k] = sep.join(parts)
+            elif parts:
+                clean[k] = sep.join(parts)
+            else:
+                del clean[k]
+
+    return clean
+
+
+def _find_same_exe_parent_pid(target_exe: Path, current_pid: int) -> int:
+    """Return parent PID if it is the PyInstaller `--onefile` bootloader running the same EXE."""
+    if not sys.platform.startswith("win"):
+        return 0
+    try:
+        ppid = os.getppid()
+    except OSError:
+        return 0
+    if not ppid or ppid <= 0 or ppid == current_pid:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+        process_query_limited_info = 0x1000
+        handle = kernel32.OpenProcess(process_query_limited_info, False, ppid)
+        if not handle:
+            return 0
+        try:
+            buf_size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(buf_size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_size)):
+                return 0
+            parent_exe = Path(buf.value).resolve()
+            if str(parent_exe).lower() == str(target_exe.resolve()).lower():
+                return int(ppid)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return 0
+    return 0
+
+
 def launch_windows_self_update(
     staged: StagedAppUpdate,
     *,
     updates_dir: Path,
     target_exe: Path | None = None,
     current_pid: int | None = None,
+    parent_pid: int | None = None,
 ) -> Path:
     """Spawn detached PowerShell self-updater so this process can exit and swap cleanly."""
     if not sys.platform.startswith("win"):
@@ -581,9 +772,16 @@ def launch_windows_self_update(
     if actual_sha != staged.sha256.lower():
         raise AppUpdateError("업데이트 직전 스테이징 파일의 SHA-256 검증에 실패했습니다.")
 
-    script_path = write_windows_updater_script(updates_dir)
+    updates_root = updates_dir.resolve()
+    script_path = write_windows_updater_script(updates_root)
+    log_path = (updates_root / "apply_update.log").resolve()
     ps_exe = _resolve_powershell_exe()
     pid = os.getpid() if current_pid is None else int(current_pid)
+    ppid = (
+        _find_same_exe_parent_pid(exe_path, pid)
+        if parent_pid is None
+        else max(0, int(parent_pid))
+    )
 
     cmd = [
         ps_exe,
@@ -603,16 +801,23 @@ def launch_windows_self_update(
         str(exe_path),
         "-ExpectedSha256",
         staged.sha256.lower(),
+        "-ParentPid",
+        str(ppid),
+        "-LogFile",
+        str(log_path),
     ]
+    # Per Win32 CreateProcess spec, DETACHED_PROCESS and CREATE_NO_WINDOW must NOT be combined
+    # (combining them causes CREATE_NO_WINDOW to be ignored).
     creationflags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
+    clean_env = build_clean_updater_env()
     try:
         subprocess.Popen(
             cmd,
-            cwd=str(updates_dir.resolve()),
+            cwd=str(updates_root),
+            env=clean_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
