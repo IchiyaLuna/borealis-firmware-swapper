@@ -1,0 +1,120 @@
+name: Build & Release Borealis Battery Monitor (Windows EXE)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "tools/battery_monitor/**"
+      - ".github/workflows/build-battery-monitor.yml"
+    tags: ["battery-v*"]
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "tools/battery_monitor/**"
+      - ".github/workflows/build-battery-monitor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: tools/battery_monitor
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install -e .
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Package Windows standalone EXE
+        run: pyinstaller --clean --noconfirm battery_monitor.spec
+
+      - name: Generate SHA-256 checksum
+        run: |
+          python -c "import hashlib, pathlib; p = pathlib.Path('dist/BorealisBatteryMonitor.exe'); line = hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name; pathlib.Path('dist/SHA256SUMS.txt').write_text(line + chr(10), encoding='ascii'); print(line)"
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BorealisBatteryMonitor-Windows-x64
+          path: |
+            tools/battery_monitor/dist/BorealisBatteryMonitor.exe
+            tools/battery_monitor/dist/SHA256SUMS.txt
+
+  release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/battery-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: BorealisBatteryMonitor-Windows-x64
+          path: release-assets
+
+      - name: Verify checksum
+        working-directory: release-assets
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          SHA_LINE="$(cat release-assets/SHA256SUMS.txt)"
+          NOTES=$(cat <<EOF
+          ## Borealis Battery Monitor ${TAG_NAME}
+
+          Standalone Windows tray utility for SteamVR wireless battery monitoring and Borealis wired USB charge wear estimation.
+
+          > Independent companion tool bundled in this repository under \`tools/battery_monitor/\`.
+          > Uses \`battery-v*\` release tags so \`BorealisSwapper.exe\` self-updates stay strictly isolated.
+
+          ### Included Assets
+          - \`BorealisBatteryMonitor.exe\` — Standalone Windows x64 tray GUI executable
+          - \`SHA256SUMS.txt\` — SHA-256 checksum
+
+          ### SHA-256 Checksum
+          \`\`\`text
+          ${SHA_LINE}
+          \`\`\`
+          EOF
+          )
+
+          EXTRA_ARGS=()
+          if [[ "$TAG_NAME" == *-alpha* || "$TAG_NAME" == *-beta* || "$TAG_NAME" == *-rc* || "$TAG_NAME" == *-poc* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              release-assets/BorealisBatteryMonitor.exe \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "Borealis Battery Monitor $TAG_NAME" \
+              --notes "$NOTES" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}" \
+              release-assets/BorealisBatteryMonitor.exe \
+              release-assets/SHA256SUMS.txt
+          fi

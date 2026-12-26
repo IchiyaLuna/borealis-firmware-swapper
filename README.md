@@ -71,6 +71,12 @@ pyinstaller --clean --noconfirm borealis_swapper.spec
 * Windows: `%LOCALAPPDATA%\BorealisSwapper\` (소스, ATfE 툴체인, Aurora FPGA, 빌드 산출물, 캘리브레이션 백업, `state.json`)
 * 환경변수 `BOREALIS_SWAPPER_HOME`으로 경로 변경 가능
 
+## 컴패니언 도구: Borealis Battery Monitor (독립 실행 앱)
+* **[tools/battery_monitor/](tools/battery_monitor/README.md)** — `BorealisSwapper.exe`와 완전히 분리된 독립 Windows 트레이 배터리 모니터링 유틸리티(`BorealisBatteryMonitor.exe`)입니다.
+  * **무선 OpenVR 모니터링:** SteamVR 실행 중 무선 연결된 트래커·인덱컨·HMD의 잔량(`%`), 방전 속도(`%/h`), 예상 잔여 시간, 소프트웨어 누적 사이클, 조기 꺼짐 징후 및 동종 기기 소모 편차를 SQLite DB에 장기 기록합니다.
+  * **유선 Borealis 충전 웨어율 적산:** SteamVR 종료 후 USB로 충전 중인 Borealis 기기의 읽기 전용 `battery` 콘솔(`mV`/`mA`)을 적분해 추정 만충 용량(`mAh`)과 건강도(SoH % / 웨어율 %)를 자동 계산합니다.
+  * **충돌 방지 & 분리 배포:** `BorealisSwapper.exe`나 플래싱 도구/Bootloader(`28DE:2301`) 감지 시 USB HID 폴링을 즉시 양보하며, 전용 워크플로우([build-battery-monitor.yml](.github/workflows/build-battery-monitor.yml))와 독립 태그(`battery-v*`)로 빌드·배포됩니다.
+
 ## 감사의 말 (Credits & Acknowledgments)
 * **[Nyabsi/Borealis](https://github.com/Nyabsi/Borealis)** (MPL-2.0) — 오픈소스 Watchman v3 펌웨어, Aurora FPGA 절전 설계, 펌웨어 포맷 및 HID 프로토콜의 원저작자.
 * **[Arm Toolchain for Embedded (ATfE)](https://github.com/arm/arm-toolchain)** — Windows 네이티브 ARM LLVM 크로스 컴파일러.
