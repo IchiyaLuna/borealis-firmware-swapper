@@ -20,6 +20,8 @@ _TONE_TO_OBJECT_NAME: dict[str, str] = {
 
 
 def set_widget_style_id(widget: QWidget, obj_name: str) -> None:
+    if widget.objectName() == obj_name:
+        return
     widget.setObjectName(obj_name)
     widget.style().unpolish(widget)
     widget.style().polish(widget)

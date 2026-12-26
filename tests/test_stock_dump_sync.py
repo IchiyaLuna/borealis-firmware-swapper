@@ -13,7 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from borealis_swapper.config import (
+    APP_NAME,
     STOCK_DUMP_SPECS,
+    AppPaths,
     StockDumpBoardSpec,
     StockDumpFileSpec,
 )
@@ -130,6 +132,27 @@ class TestStockDumpSync(unittest.TestCase):
             self.assertEqual(sel.app_fw.path.name, "vive_tracker_ver3_application_v1592875850.fw")
             self.assertEqual(sel.ice40_fw.path.name, "vive_tracker_ver3_fpga.fw")
 
+        # P0-1 regression: default `AppPaths(.../BorealisSwapper).stock_cache_dir` MUST NOT be rejected
+        # just because the ancestor app directory contains "Borealis"!
+        with tempfile.TemporaryDirectory() as td:
+            paths = AppPaths(root=Path(td) / "Local" / APP_NAME)
+            paths.ensure_dirs()
+            with (
+                patch.dict("borealis_swapper.core.github_sync.STOCK_DUMP_SPECS", {"vive_tracker_ver3": fake_spec}),
+                patch("borealis_swapper.core.github_sync.urllib.request.urlopen", side_effect=fake_urlopen),
+            ):
+                sync_stock_firmware_dump("vive_tracker_ver3", paths.stock_cache_dir)
+            sel_prod = discover_stock_firmware(
+                "vive_tracker_ver3",
+                steamvr_dir=None,
+                extra_dirs=(paths.stock_cache_dir,),
+            )
+            self.assertTrue(sel_prod.is_complete)
+            self.assertEqual(sel_prod.source, "auto_cache")
+            assert sel_prod.app_fw and sel_prod.app_fw.path and sel_prod.ice40_fw and sel_prod.ice40_fw.path
+            self.assertEqual(sel_prod.app_fw.path.name, "vive_tracker_ver3_application_v1592875850.fw")
+            self.assertEqual(sel_prod.ice40_fw.path.name, "vive_tracker_ver3_fpga.fw")
+
     def test_steamvr_manifest_files_take_priority_over_cached_dumps(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             svr = Path(td) / "SteamVR"
@@ -233,7 +256,7 @@ class TestStockDumpSync(unittest.TestCase):
         good_idx = make_fake_ice40_fw("iCE40HX8K-BG121", aurora_design=2)
         good_v2 = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
 
-        # 1) Valid zip with extensionless `aurora-vive2` -> normalized to `aurora-vive2.fw`!
+        # 1) Valid zip with extensionless `aurora-vive2` matching whitelist -> normalized to `aurora-vive2.fw`!
         zip_ok = _build_zip(good_v3, good_idx, good_v2, v2_name="aurora-vive2")
         rel_ok = AuroraReleaseInfo(
             tag_name="v0.0.1-fpga",
@@ -246,6 +269,10 @@ class TestStockDumpSync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with (
                 patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_ok),
+                patch(
+                    "borealis_swapper.core.github_sync.VIVE_TRACKER_2_SLEEP_FPGA_SHA256",
+                    _sha256(good_v2),
+                ),
                 patch(
                     "borealis_swapper.core.github_sync.urllib.request.urlopen",
                     side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_ok),
@@ -260,6 +287,55 @@ class TestStockDumpSync(unittest.TestCase):
             assert v2_info.path is not None
             self.assertEqual(v2_info.path.name, "aurora-vive2.fw")
             self.assertTrue(v2_info.path.is_file())
+
+            # P1-2 regression: re-syncing the same tag with updated `aurora-vive2` MUST overwrite stale `aurora-vive2.fw`!
+            import struct
+            import zlib
+            from borealis_swapper.core.fw_format import FOOTER_STRUCT, FW_MAGIC, TARGET_ICE40, crc32_u32
+
+            raw_v2_alt = (
+                b"\xff\x00Lattice\x00iCEcube2 2017.08.27940\x00Part: iCE40HX8K-CB132\x00"
+                b"Date: Dec 20 2018\x00\x00\xff\x7e\xaa\x99\x7e" + b"\x33" * 512
+            )
+            pl_alt = zlib.compress(raw_v2_alt, 9)
+            f0_alt = FOOTER_STRUCT.pack(
+                FW_MAGIC, TARGET_ICE40, len(pl_alt), crc32_u32(pl_alt), 1, b"2026-12-20 00:00:00", b"stock", 0
+            )
+            good_v2_updated = pl_alt + f0_alt[:52] + struct.pack("<I", crc32_u32(f0_alt))
+            zip_updated = _build_zip(good_v3, good_idx, good_v2_updated, v2_name="aurora-vive2")
+            rel_updated = AuroraReleaseInfo(
+                tag_name="v0.0.1-fpga",
+                asset_name="Aurora-FPGA-firmware.zip",
+                download_url="https://github.com/Nyabsi/Borealis/releases/download/v0.0.1-fpga/Aurora-FPGA-firmware.zip",
+                expected_sha256=_sha256(zip_updated),
+                published_at="2026-12-21T00:00:00Z",
+                html_url="https://github.com/Nyabsi/Borealis/releases/tag/v0.0.1-fpga",
+            )
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_updated),
+                patch(
+                    "borealis_swapper.core.github_sync.VIVE_TRACKER_2_SLEEP_FPGA_SHA256",
+                    _sha256(good_v2_updated),
+                ),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_updated),
+                ),
+            ):
+                res_upd = sync_aurora_fpga(Path(td) / "aurora")
+            self.assertEqual(res_upd.fpga_files["vive_tracker"].file_sha256, _sha256(good_v2_updated))
+
+        # 1b) Unwhitelisted unpatched CB132 bitstream (e.g. Index HMD corelv) MUST be rejected!
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_ok),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_ok),
+                ),
+            ):
+                with self.assertRaisesRegex(SyncError, "화이트리스트"):
+                    sync_aurora_fpga(Path(td) / "aurora")
 
         # 2) Tampered `aurora-vive2` containing BRLS design=2 MUST be rejected!
         zip_patched_v2 = _build_zip(good_v3, good_idx, good_v3, v2_name="aurora-vive2")

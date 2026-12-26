@@ -544,6 +544,120 @@ class TestGuiViewModels(unittest.TestCase):
         self.assertIn("순정 .fw 직접 지정", rd.readiness_summary)
         self.assertNotIn("공식 덤프", rd.readiness_summary)
 
+    def test_stock_device_and_bootloader_auto_prepare_when_upstream_is_ahead_of_local_build(self) -> None:
+        """Decision 3 regression: always pull & build latest commit even when target is on Stock/Bootloader."""
+        old_sha = "1" * 40
+        new_sha = "2" * 40
+        fake_fw = self.root / "borealis_v3_old.fw"
+        fake_fw.write_bytes(b"fw")
+        fake_aur = self.root / "aurora-vive3.fw"
+        fake_aur.write_bytes(b"aur")
+        self.store.record_build(
+            board_type="vive_tracker_ver3",
+            commit_sha=old_sha,
+            build_epoch=1798049000,
+            fw_path=fake_fw,
+            bin_path=self.root / "old.bin",
+            app_raw_size=1024,
+            app_raw_crc32=0x11111111,
+            fw_sha256="aa" * 32,
+        )
+        self.store.record_aurora(
+            tag_name="v0.0.1-fpga",
+            asset_name="Aurora.zip",
+            asset_sha256="bb" * 32,
+            extracted_dir=self.root,
+            files_meta={"vive_tracker_ver3": {"path": str(fake_aur)}},
+        )
+        upstream_newer = UpstreamUpdateStatus(
+            remote_commit=RemoteCommitInfo(new_sha, new_sha[:7], 1798060000, "2026-12-26T12:00:00Z", "New fix"),
+            local_commit_sha=old_sha,
+            source_update_available=True,
+            compare_status="update_available",
+            ahead_by=1,
+            compare_url="https://github.com/Nyabsi/Borealis",
+            recent_commits=(),
+            remote_aurora=None,
+            local_aurora_tag="v0.0.1-fpga",
+            local_aurora_sha256="bb" * 32,
+            aurora_update_available=False,
+            checked_at=1798060000,
+        )
+
+        # Stock tracker with existing older local build -> MUST auto-prepare latest commit!
+        snap_stock = _make_snapshot(
+            serial="LHR-STK01", hwid=0x84020109, is_borealis=False, aurora_design=None
+        )
+        usb_stock = UsbSteamVrDevice(
+            "28de:2300:LHR-STK01", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-STK01", "Watchman", "Valve",
+            "mock://stk", ((0, "mock://stk"),), "watchman_v3_app",
+        )
+        entry_stock = ScannedDeviceEntry(
+            usb_stock, snap_stock, self.store.resolve_installed_status(snap_stock),
+            None, False, False, True, "", snap_stock.friendly_name,
+        )
+        outcome_stock = ScanOutcome(
+            interlock=InterlockReport((usb_stock,), False, (), True, "ready_app", usb_stock, ()),
+            device_entries=(entry_stock,),
+            other_vr_devices=(),
+        )
+        rd = evaluate_action_readiness(
+            outcome=outcome_stock,
+            selected_device_key=usb_stock.device_key,
+            bootloader_board_choice="vive_tracker_ver3",
+            store=self.store,
+            steamvr=self.steamvr,
+            stock_cache={},
+            upstream=upstream_newer,
+        )
+        self.assertTrue(rd.borealis_files_ready)
+        self.assertTrue(rd.borealis_needs_auto_prepare)
+        self.assertEqual(rd.borealis_button_text, "최신 Borealis 빌드 후 적용")
+
+        # When local build matches upstream head -> no redundant rebuild required!
+        upstream_same = UpstreamUpdateStatus(
+            remote_commit=RemoteCommitInfo(old_sha, old_sha[:7], 1798049000, "2026-12-26T00:00:00Z", "Same"),
+            local_commit_sha=old_sha,
+            source_update_available=False,
+            compare_status="up_to_date",
+            ahead_by=0,
+            compare_url="https://github.com/Nyabsi/Borealis",
+            recent_commits=(),
+            remote_aurora=None,
+            local_aurora_tag="v0.0.1-fpga",
+            local_aurora_sha256="bb" * 32,
+            aurora_update_available=False,
+            checked_at=1798060000,
+        )
+        rd_same = evaluate_action_readiness(
+            outcome=outcome_stock,
+            selected_device_key=usb_stock.device_key,
+            bootloader_board_choice="vive_tracker_ver3",
+            store=self.store,
+            steamvr=self.steamvr,
+            stock_cache={},
+            upstream=upstream_same,
+        )
+        self.assertFalse(rd_same.borealis_needs_auto_prepare)
+        self.assertEqual(rd_same.borealis_button_text, "Borealis 절전 펌웨어 적용")
+
+        # P0-3 regression: unresponsive console (git_tag=None, app_version=None, empty flash_regions)
+        # MUST resolve to `mixed_or_unknown`, NEVER falsely to `stock`!
+        unresp_snap = DeviceSnapshot(
+            serial="LHR-UNR01",
+            usb_path="mock://unr",
+            version_report=snap_stock.version_report,
+            identity=snap_stock.identity,
+            console_info=ConsoleInfoStatus(None, None, None, None, None, None),
+            flash_regions={},
+            aurora_design_log=None,
+            beam_status=None,
+            battery=None,
+        )
+        unresp_verdict = self.store.resolve_installed_status(unresp_snap)
+        self.assertEqual(unresp_verdict.mode, "mixed_or_unknown")
+        self.assertIn("콘솔 응답 없음", unresp_verdict.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

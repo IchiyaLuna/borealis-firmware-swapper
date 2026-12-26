@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import inspect
 import os
 import re
 import shutil
@@ -78,7 +79,7 @@ class BuildArtifact:
 
 
 def _parse_makefile_vars(makefile_text: str) -> dict[str, str]:
-    """Parse simple `VAR := val` and backslash-continued multiline assignments."""
+    """Parse simple `VAR := val`, `VAR += val`, and backslash-continued multiline assignments."""
     lines = makefile_text.splitlines()
     joined: list[str] = []
     buf = ""
@@ -94,17 +95,22 @@ def _parse_makefile_vars(makefile_text: str) -> dict[str, str]:
         joined.append(buf)
 
     vars_out: dict[str, str] = {}
-    assign_re = re.compile(r"^([A-Za-z0-9_]+)\s*(?::=|\?=|=)\s*(.*)$")
+    assign_re = re.compile(r"^([A-Za-z0-9_]+)\s*(\+=|:=|\?=|=)\s*(.*)$")
     for line in joined:
         if not line or line.lstrip().startswith("#"):
             continue
         m = assign_re.match(line)
         if m:
-            name, val = m.group(1), m.group(2).strip()
+            name, op, val = m.group(1), m.group(2), m.group(3).strip()
             # Strip trailing inline comments outside quotes
-            if " #" in val:
-                val = val.split(" #", 1)[0].strip()
-            vars_out[name] = val
+            val = re.split(r"[ \t]+#", val, maxsplit=1)[0].strip()
+            if op == "+=":
+                prev = vars_out.get(name, "").strip()
+                vars_out[name] = f"{prev} {val}".strip() if prev else val
+            elif op == "?=":
+                vars_out.setdefault(name, val)
+            else:
+                vars_out[name] = val
     return vars_out
 
 
@@ -265,24 +271,61 @@ def ensure_toolchain(
                     if progress and idx % 200 == 0:
                         progress(f"ARM LLVM {spec.version} 압축 해제 중...", idx, total)
         else:
+            supports_filter = "filter" in inspect.signature(tarfile.TarFile.extract).parameters
             with tarfile.open(archive_path, mode="r:xz") as tf:
                 members = tf.getmembers()
                 total = len(members)
                 for idx, member in enumerate(members, 1):
-                    parts = Path(member.name).parts
+                    raw_path = Path(member.name)
+                    if raw_path.is_absolute() or ".." in raw_path.parts:
+                        raise BuildError(f"툴체인 아카이브 경로 이탈 차단: {member.name}")
+                    parts = raw_path.parts
                     rel_parts = parts[1:] if len(parts) > 1 else parts
                     if not rel_parts or rel_parts[0] in skip_top:
                         continue
                     member.name = str(Path(*rel_parts))
-                    tf.extract(member, staging, filter="tar")
+                    if member.islnk() and member.linkname:
+                        link_parts = Path(member.linkname).parts
+                        if len(link_parts) > 1 and link_parts[0] == parts[0]:
+                            member.linkname = str(Path(*link_parts[1:]))
+                    target = (staging / member.name).resolve()
+                    if target != staging_resolved and staging_resolved not in target.parents:
+                        raise BuildError(f"툴체인 아카이브 경로 이탈 차단: {member.name}")
+                    if supports_filter:
+                        tf.extract(member, staging, filter="tar")
+                    else:
+                        tf.extract(member, staging)
                     if progress and idx % 200 == 0:
                         progress(f"ARM LLVM {spec.version} 압축 해제 중...", idx, total)
     finally:
         archive_path.unlink(missing_ok=True)
 
-    if install_dir.exists():
-        shutil.rmtree(install_dir)
-    staging.rename(install_dir)
+    old_install = toolchains_dir / f".atfe-{spec.version}.old"
+    if old_install.exists():
+        shutil.rmtree(old_install, ignore_errors=True)
+    moved_old = False
+    try:
+        if install_dir.exists():
+            install_dir.rename(old_install)
+            moved_old = True
+        for attempt in range(4):
+            try:
+                staging.rename(install_dir)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.1)
+    except OSError:
+        if moved_old and old_install.exists() and not install_dir.exists():
+            try:
+                old_install.rename(install_dir)
+            except OSError:
+                pass
+        raise
+    finally:
+        if old_install.exists() and install_dir.exists():
+            shutil.rmtree(old_install, ignore_errors=True)
 
     bins = _find_toolchain_binaries(install_dir)
     if bins is None:
@@ -415,16 +458,20 @@ def build_borealis_firmware(
 
     def _compile_one(item: tuple[Path, Path, list[str]]) -> tuple[Path, int, str]:
         src, _obj, cmd = item
-        cp = subprocess.run(
-            cmd,
-            cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-            creationflags=cflags_creation,
-        )
-        return src, cp.returncode, (cp.stdout + cp.stderr).strip()
+        try:
+            cp = subprocess.run(
+                cmd,
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=60,
+                creationflags=cflags_creation,
+            )
+            return src, cp.returncode, (cp.stdout + cp.stderr).strip()
+        except subprocess.TimeoutExpired:
+            return src, -1, f"clang 컴파일 시간 초과 (60초): {src.name}"
 
     workers = max(1, min(os.cpu_count() or 4, 16))
     completed = 0
@@ -442,15 +489,21 @@ def build_borealis_firmware(
     if errors:
         raise BuildError("컴파일 오류 발생:\n" + "\n\n".join(errors[:5]))
 
-    # Link via response file to avoid Windows 32 KB command-line length limit
+    # Link via pure-ASCII relative paths inside response file (avoids both the Windows 32 KB
+    # command-line limit AND CP949/UTF-8 mojibake on Korean Windows user profile paths!)
     elf_path = output_dir / "firmware.elf"
     bin_path = output_dir / "firmware.bin"
     fw_path = output_dir / "firmware.fw"
     rsp_path = output_dir / "objects.rsp"
-    rsp_path.write_text(
-        "\n".join(f'"{p.as_posix()}"' for p in obj_paths) + "\n",
-        encoding="utf-8",
-    )
+    out_resolved = output_dir.resolve()
+    rsp_entries: list[str] = []
+    for p in obj_paths:
+        try:
+            rel_obj = p.resolve().relative_to(out_resolved).as_posix()
+        except ValueError:
+            rel_obj = p.as_posix()
+        rsp_entries.append(f'"{rel_obj}"')
+    rsp_path.write_text("\n".join(rsp_entries) + "\n", encoding="utf-8")
 
     if progress:
         progress(f"링크 중 ({board_type})...", total_files, total_files)
@@ -459,44 +512,56 @@ def build_borealis_firmware(
         *cpu_flags,
         "-nostartfiles",
         "-T",
-        str(repo_dir / "linker.ld"),
+        str((repo_dir / "linker.ld").resolve()),
         "-Wl,--gc-sections,--nmagic",
         "-o",
-        str(elf_path),
-        f"@{rsp_path}",
+        "firmware.elf",
+        "@objects.rsp",
     ]
-    cp_link = subprocess.run(
-        link_cmd,
-        cwd=str(repo_dir),
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-        creationflags=cflags_creation,
-    )
+    try:
+        cp_link = subprocess.run(
+            link_cmd,
+            cwd=str(output_dir),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=120,
+            creationflags=cflags_creation,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BuildError("링크 시간 초과 (120초)") from exc
     if cp_link.returncode != 0:
         raise BuildError(f"링크 실패:\n{cp_link.stdout}\n{cp_link.stderr}")
 
-    cp_objcopy = subprocess.run(
-        [str(toolchain.objcopy), "-O", "binary", str(elf_path), str(bin_path)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-        creationflags=cflags_creation,
-    )
+    try:
+        cp_objcopy = subprocess.run(
+            [str(toolchain.objcopy), "-O", "binary", str(elf_path), str(bin_path)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=60,
+            creationflags=cflags_creation,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BuildError("llvm-objcopy 시간 초과 (60초)") from exc
     if cp_objcopy.returncode != 0:
         raise BuildError(f"llvm-objcopy 실패:\n{cp_objcopy.stderr}")
 
-    cp_size = subprocess.run(
-        [str(toolchain.size), str(elf_path)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-        creationflags=cflags_creation,
-    )
-    size_summary = cp_size.stdout.strip()
+    try:
+        cp_size = subprocess.run(
+            [str(toolchain.size), str(elf_path)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=30,
+            creationflags=cflags_creation,
+        )
+        size_summary = cp_size.stdout.strip()
+    except subprocess.TimeoutExpired:
+        size_summary = ""
 
     raw_bin = bin_path.read_bytes()
     vec_errors = validate_samg55_app_binary(raw_bin)

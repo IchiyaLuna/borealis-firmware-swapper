@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -27,6 +28,7 @@ from borealis_swapper.config import (
     BOREALIS_REPO,
     BOREALIS_REPO_URL,
     STOCK_DUMP_SPECS,
+    VIVE_TRACKER_2_SLEEP_FPGA_SHA256,
     VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256,
     StockDumpFileSpec,
 )
@@ -42,6 +44,54 @@ ProgressCallback = Callable[[str, int, int], None]
 
 USER_AGENT = f"BorealisSwapper/{__version__} (+https://github.com/Nyabsi/Borealis)"
 COMMIT_META_FILE = ".borealis_commit.json"
+_MAX_ZIPBALL_EXTRACTED_BYTES = 256 * 1024 * 1024
+_MAX_AURORA_MEMBER_BYTES = 4 * 1024 * 1024
+_GIT_SUBPROCESS_TIMEOUT_S = 120
+
+
+def sha256_file(path: Path, chunk_size: int = 256 * 1024) -> str:
+    """Compute lowercase SHA-256 hex digest using streaming reads (avoids large RAM spikes)."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Atomic file replace with brief retries for transient Windows Defender locks."""
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.05)
+
+
+def _rmtree_readonly_safe(path: Path) -> None:
+    """Remove a directory tree even when Windows `.git/objects/pack/*` files are read-only."""
+    if not path.exists():
+        return
+
+    def _handle_readonly(func, p, _exc_info) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(p)
+
+    shutil.rmtree(path, onerror=_handle_readonly)
+
+
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 class SyncError(RuntimeError):
@@ -171,19 +221,32 @@ def download_file_verified(
     progress: ProgressCallback | None = None,
     timeout: int = 60,
 ) -> str:
-    """Download a file from the first working URL with streaming progress and optional SHA-256 verification."""
+    """Download a file from the first working HTTPS URL with streaming progress and SHA-256 verification."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     last_error: Exception | None = None
 
     for url in urls:
-        tmp = dest.with_suffix(dest.suffix + ".part")
+        if not url.startswith("https://"):
+            last_error = SyncError(f"안전하지 않은 다운로드 URL 차단 (HTTPS 필수): {url}")
+            continue
+        tmp: Path | None = None
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl() if hasattr(resp, "geturl") else ""
+                if isinstance(final_url, str) and final_url and not final_url.startswith("https://"):
+                    raise SyncError(f"HTTPS 외 리다이렉트 차단: {final_url}")
                 total = int(resp.headers.get("Content-Length") or 0)
                 done = 0
                 hasher = hashlib.sha256()
-                with tmp.open("wb") as out:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=dest.parent,
+                    prefix=f".{dest.name}_",
+                    suffix=".part",
+                    delete=False,
+                ) as out:
+                    tmp = Path(out.name)
                     while True:
                         chunk = resp.read(256 * 1024)
                         if not chunk:
@@ -193,16 +256,21 @@ def download_file_verified(
                         done += len(chunk)
                         if progress:
                             progress(label, done, total)
+                    out.flush()
             actual_sha = hasher.hexdigest().lower()
             if expected_sha256 and actual_sha != expected_sha256.lower():
-                tmp.unlink(missing_ok=True)
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
                 raise SyncError(
                     f"SHA-256 검증 실패 ({dest.name}): expected {expected_sha256}, got {actual_sha}"
                 )
-            tmp.replace(dest)
+            assert tmp is not None
+            _replace_with_retry(tmp, dest)
+            tmp = None
             return actual_sha
         except (urllib.error.URLError, OSError, SyncError) as exc:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             last_error = exc
             continue
 
@@ -444,30 +512,37 @@ def read_local_commit_meta(repo_dir: Path) -> RemoteCommitInfo | None:
             pass
 
     if (repo_dir / ".git").exists() and shutil.which("git"):
-        cp = subprocess.run(
-            ["git", "-C", str(repo_dir), "log", "-1", "--format=%H%n%ct%n%cI%n%s"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-        )
-        if cp.returncode == 0:
-            lines = cp.stdout.splitlines()
-            if len(lines) >= 4:
-                return RemoteCommitInfo(
-                    sha=lines[0].strip(),
-                    short_sha=lines[0].strip()[:7],
-                    timestamp_epoch=int(lines[1].strip()),
-                    date_iso=lines[2].strip(),
-                    message=lines[3].strip(),
-                )
+        try:
+            cp = subprocess.run(
+                ["git", "-C", str(repo_dir), "log", "-1", "--format=%H%n%ct%n%cI%n%s"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=15,
+                env=_git_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if cp.returncode == 0:
+                lines = cp.stdout.splitlines()
+                if len(lines) >= 4:
+                    return RemoteCommitInfo(
+                        sha=lines[0].strip(),
+                        short_sha=lines[0].strip()[:7],
+                        timestamp_epoch=int(lines[1].strip()),
+                        date_iso=lines[2].strip(),
+                        message=lines[3].strip(),
+                    )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
     return None
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
-    """Safely extract a zip archive while blocking Zip-Slip path traversal and symlink entries."""
+    """Safely extract a zip archive while blocking Zip-Slip path traversal, symlinks, and zip bombs."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     root_resolved = dest_dir.resolve()
+    total_written = 0
     for member in zf.infolist():
         # Block POSIX symlinks inside archives (mode 0120000)
         unix_mode = (member.external_attr >> 16) & 0o170000
@@ -484,7 +559,14 @@ def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(member) as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=256 * 1024)
+                while True:
+                    chunk = src.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > _MAX_ZIPBALL_EXTRACTED_BYTES:
+                        raise SyncError("압축 해제 크기가 안전 한도(256MB)를 초과하여 차단했습니다.")
+                    dst.write(chunk)
 
 
 def _write_local_commit_meta(repo_dir: Path, commit: RemoteCommitInfo) -> None:
@@ -525,6 +607,7 @@ def sync_borealis_source(
 
     if git_exe and (not repo_dir.exists() or (repo_dir / ".git").exists()):
         try:
+            git_env = _git_env()
             if not (repo_dir / ".git").exists():
                 if progress:
                     progress(f"git clone ({remote.short_sha}) 진행 중...", 0, 0)
@@ -535,6 +618,8 @@ def sync_borealis_source(
                     text=True,
                     errors="replace",
                     check=False,
+                    timeout=_GIT_SUBPROCESS_TIMEOUT_S,
+                    env=git_env,
                     creationflags=cflags,
                 )
                 if cp.returncode != 0:
@@ -548,6 +633,8 @@ def sync_borealis_source(
                     text=True,
                     errors="replace",
                     check=False,
+                    timeout=_GIT_SUBPROCESS_TIMEOUT_S,
+                    env=git_env,
                     creationflags=cflags,
                 )
                 cp2 = subprocess.run(
@@ -556,15 +643,39 @@ def sync_borealis_source(
                     text=True,
                     errors="replace",
                     check=False,
+                    timeout=30,
+                    env=git_env,
                     creationflags=cflags,
                 )
                 if cp1.returncode != 0 or cp2.returncode != 0:
                     raise SyncError((cp1.stderr + "\n" + cp2.stderr).strip() or "git pull 실패")
 
-            _write_local_commit_meta(repo_dir, remote)
-            return SourceSyncResult(repo_dir=repo_dir, commit=remote, method="git", updated=True)
-        except SyncError:
-            # Fall through to zipball if git fails (e.g. broken credential helper on Windows)
+            # Verify actual checked-out HEAD so COMMIT_META_FILE never drifts from the working tree
+            cp_head = subprocess.run(
+                [git_exe, "-C", str(repo_dir), "log", "-1", "--format=%H%n%ct%n%cI%n%s"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=15,
+                env=git_env,
+                creationflags=cflags,
+            )
+            actual_commit = remote
+            if cp_head.returncode == 0:
+                head_lines = cp_head.stdout.splitlines()
+                if len(head_lines) >= 4 and len(head_lines[0].strip()) == 40:
+                    actual_commit = RemoteCommitInfo(
+                        sha=head_lines[0].strip(),
+                        short_sha=head_lines[0].strip()[:7],
+                        timestamp_epoch=int(head_lines[1].strip()),
+                        date_iso=head_lines[2].strip(),
+                        message=head_lines[3].strip(),
+                    )
+            _write_local_commit_meta(repo_dir, actual_commit)
+            return SourceSyncResult(repo_dir=repo_dir, commit=actual_commit, method="git", updated=True)
+        except (SyncError, OSError, subprocess.SubprocessError, ValueError):
+            # Fall through to zipball if git fails/times out (e.g. broken credential helper on Windows)
             pass
 
     # Zero-Git fallback: download exact commit zipball from GitHub
@@ -588,12 +699,27 @@ def sync_borealis_source(
         extracted_repo = top_dirs[0]
 
         staging = repo_dir.parent / f".{repo_dir.name}.staging"
-        if staging.exists():
-            shutil.rmtree(staging)
+        old_bak = repo_dir.parent / f".{repo_dir.name}.old"
+        _rmtree_readonly_safe(staging)
+        _rmtree_readonly_safe(old_bak)
         shutil.move(str(extracted_repo), str(staging))
-        if repo_dir.exists():
-            shutil.rmtree(repo_dir)
-        staging.rename(repo_dir)
+        moved_old = False
+        try:
+            if repo_dir.exists():
+                repo_dir.rename(old_bak)
+                moved_old = True
+            staging.rename(repo_dir)
+        except OSError:
+            if moved_old and old_bak.exists() and not repo_dir.exists():
+                try:
+                    old_bak.rename(repo_dir)
+                except OSError:
+                    pass
+            _rmtree_readonly_safe(staging)
+            raise
+        finally:
+            if old_bak.exists() and repo_dir.exists():
+                _rmtree_readonly_safe(old_bak)
 
     _write_local_commit_meta(repo_dir, remote)
     return SourceSyncResult(repo_dir=repo_dir, commit=remote, method="zipball", updated=True)
@@ -625,7 +751,7 @@ def sync_aurora_fpga(
     need_download = True
     actual_sha = ""
     if zip_dest.is_file():
-        actual_sha = hashlib.sha256(zip_dest.read_bytes()).hexdigest().lower()
+        actual_sha = sha256_file(zip_dest)
         if not expected_sha or actual_sha == expected_sha:
             need_download = False
 
@@ -638,8 +764,10 @@ def sync_aurora_fpga(
             progress=progress,
         )
 
-    # Extract non-macOS metadata files cleanly with Zip-Slip & collision guards
-    seen_names: set[str] = set()
+    # Extract non-macOS metadata files cleanly with Zip-Slip, size cap & collision guards.
+    # Track exact extracted member names so stale normalized `.fw` files from an earlier run
+    # can NEVER shadow newly extracted extensionless members (e.g. `aurora-vive2`).
+    extracted_files: dict[str, Path] = {}
     with zipfile.ZipFile(zip_dest) as zf:
         for member in zf.infolist():
             if member.is_dir():
@@ -656,30 +784,37 @@ def sync_aurora_fpga(
             leaf = rel.name
             if not leaf or leaf in (".", ".."):
                 continue
-            if leaf in seen_names:
+            if leaf in extracted_files:
                 raise SyncError(f"Aurora 아카이브에 중복 파일명이 존재합니다: {leaf}")
-            seen_names.add(leaf)
+            with zf.open(member) as src:
+                payload = src.read(_MAX_AURORA_MEMBER_BYTES + 1)
+                if len(payload) > _MAX_AURORA_MEMBER_BYTES:
+                    raise SyncError(
+                        f"Aurora 아카이브 파일({leaf}) 크기가 안전 한도({_MAX_AURORA_MEMBER_BYTES:,}B)를 초과합니다."
+                    )
             out_path = target_dir / leaf
-            out_path.write_bytes(zf.read(member))
+            tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
+            tmp_out.write_bytes(payload)
+            _replace_with_retry(tmp_out, out_path)
+            extracted_files[leaf] = out_path
 
     # Validate supported board FPGA bitstreams strictly
     fpga_files: dict[str, FirmwareInfo] = {}
     for profile in POC_PROFILES:
         fw_path: Path | None = None
         for cand_name in profile.aurora_archive_candidates:
-            cand = target_dir / cand_name
-            if cand.is_file():
-                fw_path = cand
+            if cand_name in extracted_files and extracted_files[cand_name].is_file():
+                fw_path = extracted_files[cand_name]
                 break
         if fw_path is None:
             raise SyncError(f"Aurora 아카이브에 필수 파일 누락: {profile.aurora_filename}")
-        # Normalize extensionless members (e.g. `aurora-vive2` -> `aurora-vive2.fw`) for clean cache/UI handling
+        # Normalize extensionless members (e.g. `aurora-vive2` -> `aurora-vive2.fw`) cleanly on every sync
         norm_name = profile.aurora_cache_filename
         if norm_name and fw_path.name != norm_name:
             norm_path = target_dir / norm_name
             tmp_norm = norm_path.with_suffix(norm_path.suffix + ".tmp")
             tmp_norm.write_bytes(fw_path.read_bytes())
-            tmp_norm.replace(norm_path)
+            _replace_with_retry(tmp_norm, norm_path)
             fw_path = norm_path
         info = inspect_fw_file(fw_path)
         if not info.is_valid or len(info.footers) != 1:
@@ -709,6 +844,14 @@ def sync_aurora_fpga(
             if info.file_sha256.lower() == VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256:
                 raise SyncError(
                     f"{fw_path.name}은 TS4231 절전을 지원하지 않는 구버전 FPGA(v2.19)입니다."
+                )
+            if (
+                profile.board_type == "vive_tracker"
+                and info.file_sha256.lower() != VIVE_TRACKER_2_SLEEP_FPGA_SHA256
+            ):
+                raise SyncError(
+                    f"{fw_path.name} SHA-256({info.file_sha256[:12]}...)이 검증된 "
+                    f"Valve CB132 v2.26 화이트리스트({VIVE_TRACKER_2_SLEEP_FPGA_SHA256[:12]}...)와 일치하지 않습니다."
                 )
         fpga_files[profile.board_type] = info
 
@@ -761,7 +904,7 @@ def _ensure_single_stock_dump(
         raise SyncError(f"순정 펌웨어 저장 경로 이탈 차단: {spec.filename}")
 
     if dest_path.is_file():
-        actual_sha = hashlib.sha256(dest_path.read_bytes()).hexdigest().lower()
+        actual_sha = sha256_file(dest_path)
         if actual_sha == spec.sha256.lower():
             try:
                 return _validate_stock_dump_fw(dest_path, board_type, expected_target), False

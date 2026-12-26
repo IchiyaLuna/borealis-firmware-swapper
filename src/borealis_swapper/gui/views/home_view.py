@@ -311,8 +311,8 @@ class HomeView(QWidget):
             widget.clicked.connect(self.device_selected.emit)
             self._card_widgets[card_model.device_key] = widget
             self.cards_grid.addWidget(widget, idx // cols, idx % cols)
-        for c in range(cols):
-            self.cards_grid.setColumnStretch(c, 1)
+        for c in range(max(2, self.cards_grid.columnCount())):
+            self.cards_grid.setColumnStretch(c, 1 if c < cols else 0)
 
     def set_bootloader_board_choice(self, board_type: str) -> None:
         btn = self._board_buttons.get(board_type)

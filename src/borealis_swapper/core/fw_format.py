@@ -280,6 +280,8 @@ def inspect_fw_bytes(data: bytes, path: Path | None = None) -> FirmwareInfo:
     payload_end = end
     if payload_end >= 8 and data[payload_end - 8 : payload_end - 4] == BRLS_TAG:
         aurora_design = struct.unpack_from("<H", data, payload_end - 4)[0]
+        if aurora_design == 0:
+            errors.append("Invalid zero-version BRLS trailer tag")
         payload_end -= 8
 
     payload = data[:payload_end]

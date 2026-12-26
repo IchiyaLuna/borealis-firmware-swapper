@@ -131,6 +131,7 @@ class FocusProgressView(QWidget):
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(3000)
         self.log_view.setMinimumHeight(140)
         self.log_view.setMaximumHeight(220)
         self.log_view.setVisible(False)

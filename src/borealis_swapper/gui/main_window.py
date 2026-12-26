@@ -48,6 +48,7 @@ from borealis_swapper.core.steamvr_locator import (
     SteamVrInstallation,
     StockFirmwareSelection,
     detect_steamvr,
+    discover_all_stock_firmware,
     discover_stock_firmware,
     resolve_steamvr_dir_selection,
 )
@@ -110,6 +111,7 @@ class MainWindow(QMainWindow):
         self.upstream_status: UpstreamUpdateStatus | None = None
         self.app_update_status: AppUpdateStatus | None = None
         self.stock_cache: dict[str, StockFirmwareSelection] = {}
+        self._stock_hwids_used: dict[str, int | None] = {}
         self._cached_snapshots: dict[str, DeviceSnapshot] = {}
 
         self._selected_device_key: str | None = None
@@ -147,8 +149,8 @@ class MainWindow(QMainWindow):
         self.resize(1080, 760)
 
         self._build_ui()
-        self._refresh_steamvr_and_stock()
-        self._refresh_advanced_build_cards()
+        self._refresh_steamvr_and_stock(render_home=False)
+        self._refresh_advanced_build_cards(render_home=False)
         self._render_home()
 
         # Fast debounced scan triggered by Windows WM_DEVICECHANGE USB hotplug events
@@ -367,14 +369,17 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"{APP_DISPLAY_NAME} v{__version__}")
         self._render_home()
 
-    def _stop_and_wait_scan(self) -> None:
+    def _stop_and_wait_scan(self) -> bool:
         """Cooperatively cancel any in-flight DeviceScanWorker and verify all HID handles are closed."""
         self._poll_timer.stop()
         self._hotplug_debounce.stop()
-        if self._scan_worker is not None and self._scan_worker.isRunning():
-            self._scan_worker.cancel()
-            QApplication.processEvents()
-            self._scan_worker.wait(5000)
+        worker = self._scan_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            if not worker.wait(5000):
+                self.append_log("경고: 백그라운드 USB 스캔 스레드가 제한 시간(5초) 내에 종료되지 않았습니다.")
+                return False
+        return True
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._restarting_for_update:
@@ -432,7 +437,11 @@ class MainWindow(QMainWindow):
     def _open_data_folder(self) -> None:
         if self.busy or self._in_modal_action:
             return
-        open_local_folder(self.paths.root)
+        try:
+            self.paths.root.mkdir(parents=True, exist_ok=True)
+            open_local_folder(self.paths.root)
+        except OSError as exc:
+            QMessageBox.warning(self, "폴더 열기 실패", f"데이터 폴더를 열지 못했습니다:\n{exc}")
 
     # ------------------------------------------------------------------ Device Scanning & Rendering
     def _selected_entry(self) -> ScannedDeviceEntry | None:
@@ -445,7 +454,11 @@ class MainWindow(QMainWindow):
 
     def nativeEvent(self, eventType: object, message: object) -> tuple[bool, int]:
         """Listen for Windows WM_DEVICECHANGE so USB plug-in triggers a scan within ~300ms."""
-        if sys.platform.startswith("win") and not getattr(self, "busy", True):
+        if (
+            sys.platform.startswith("win")
+            and not getattr(self, "busy", True)
+            and not getattr(self, "_in_modal_action", False)
+        ):
             try:
                 is_win_msg = (
                     eventType == b"windows_generic_MSG"
@@ -467,7 +480,7 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(eventType, message)
 
     def _on_hotplug_debounce(self) -> None:
-        if self.busy:
+        if self.busy or self._in_modal_action:
             return
         self.trigger_scan(force_inspect=False)
 
@@ -480,6 +493,7 @@ class MainWindow(QMainWindow):
             if entry.is_bootloader and entry.known_bootloader_board:
                 self._bootloader_board_choice = entry.known_bootloader_board
             if entry.detected_board_type:
+                self._maybe_refresh_hwid_stock(entry)
                 self._sync_advanced_board_combo(entry.detected_board_type)
         self._render_home()
 
@@ -546,14 +560,17 @@ class MainWindow(QMainWindow):
         if force_inspect:
             self.btn_refresh.setText("스캔 중...")
         cache = {} if force_inspect else dict(self._cached_snapshots)
-        self._scan_worker = DeviceScanWorker(
+        worker = DeviceScanWorker(
             self.store,
             force_inspect=force_inspect,
             cached_snapshots=cache,
         )
-        self._scan_worker.topology_ready.connect(self._on_scan_topology_ready)
-        self._scan_worker.finished_scan.connect(self._on_scan_finished)
-        self._scan_worker.start()
+        self._scan_worker = worker
+        worker.topology_ready.connect(self._on_scan_topology_ready)
+        worker.finished_scan.connect(self._on_scan_finished)
+        worker.finished.connect(lambda w=worker: self._on_scan_thread_exited(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_scan_topology_ready(self, prelim: ScanOutcome) -> None:
         if self.busy:
@@ -562,11 +579,7 @@ class MainWindow(QMainWindow):
         self._render_home()
 
     def _on_scan_finished(self, outcome: ScanOutcome) -> None:
-        self._scan_in_flight_force = False
-        self.btn_refresh.setText("새로고침")
         if self.busy:
-            self._pending_force_scan = False
-            self._pending_poll_scan = False
             return
         self.last_scan = outcome
         self._cached_snapshots = {
@@ -583,6 +596,7 @@ class MainWindow(QMainWindow):
             if entry.is_bootloader and entry.known_bootloader_board:
                 self._bootloader_board_choice = entry.known_bootloader_board
             if entry.detected_board_type:
+                self._maybe_refresh_hwid_stock(entry)
                 self._sync_advanced_board_combo(entry.detected_board_type)
         self._render_home()
 
@@ -599,6 +613,16 @@ class MainWindow(QMainWindow):
         elif not needs_pnp_retry:
             self._fast_pnp_retry_budget = 0
 
+    def _on_scan_thread_exited(self, worker: DeviceScanWorker) -> None:
+        """Runs on QThread.finished (guaranteed OS thread exit) so queued scans never race isRunning()."""
+        if self._scan_worker is worker:
+            self._scan_worker = None
+        self._scan_in_flight_force = False
+        self.btn_refresh.setText("새로고침")
+        if self.busy:
+            self._pending_force_scan = False
+            self._pending_poll_scan = False
+            return
         if self._pending_force_scan:
             self._pending_force_scan = False
             self._pending_poll_scan = False
@@ -608,32 +632,77 @@ class MainWindow(QMainWindow):
             self.trigger_scan(force_inspect=False)
 
     # ------------------------------------------------------------------ SteamVR & Stock
-    def _refresh_steamvr_and_stock(self) -> None:
+    def _extra_dirs_for_board(self, board_type: str) -> tuple[Path, ...]:
+        if board_type == "vive_tracker":
+            return (self.paths.stock_cache_dir, self.paths.aurora_dir)
+        return (self.paths.stock_cache_dir,)
+
+    def _current_hwids_by_board(self) -> dict[str, int | None]:
+        hwids: dict[str, int | None] = {}
+        if self.last_scan is not None:
+            for e in self.last_scan.device_entries:
+                if e.snapshot is not None and e.detected_board_type:
+                    hwids.setdefault(e.detected_board_type, e.snapshot.identity.hwid)
+        sel = self._selected_entry()
+        if sel is not None and sel.snapshot is not None and sel.detected_board_type:
+            hwids[sel.detected_board_type] = sel.snapshot.identity.hwid
+        return hwids
+
+    def _maybe_refresh_hwid_stock(self, entry: ScannedDeviceEntry) -> None:
+        """Refresh exact-HWID stock selection (e.g., Index Controller EV vs MP) when HWID changes."""
+        if entry.snapshot is None or not entry.detected_board_type:
+            return
+        bt = entry.detected_board_type
+        hwid = entry.snapshot.identity.hwid
+        if self._stock_hwids_used.get(bt) == hwid:
+            return
+        ov_app, ov_ice = self.store.get_stock_override(bt)
+        sel = discover_stock_firmware(
+            board_type=bt,
+            steamvr_dir=self.steamvr.steamvr_dir if self.steamvr else None,
+            extra_dirs=self._extra_dirs_for_board(bt),
+            override_app_fw=ov_app or None,
+            override_ice40_fw=ov_ice or None,
+            hwid=hwid,
+        )
+        self.stock_cache[bt] = sel
+        self._stock_hwids_used[bt] = hwid
+        if sel.is_complete and sel.app_fw and sel.ice40_fw:
+            self.store.record_stock_hashes(
+                bt,
+                sel.app_fw.raw_crc32,
+                sel.app_fw.file_sha256,
+                sel.ice40_fw.file_sha256,
+            )
+
+    def _refresh_steamvr_and_stock(self, *, render_home: bool = True) -> None:
         saved = self.store.get_steamvr_dir()
         self.steamvr = detect_steamvr(saved or None)
-        for profile in POC_PROFILES:
-            ov_app, ov_ice = self.store.get_stock_override(profile.board_type)
-            extra = (
-                (self.paths.stock_cache_dir, self.paths.aurora_dir)
-                if profile.board_type == "vive_tracker"
-                else (self.paths.stock_cache_dir,)
-            )
-            sel = discover_stock_firmware(
-                board_type=profile.board_type,
-                steamvr_dir=self.steamvr.steamvr_dir if self.steamvr else None,
-                extra_dirs=extra,
-                override_app_fw=ov_app or None,
-                override_ice40_fw=ov_ice or None,
-            )
-            self.stock_cache[profile.board_type] = sel
+        board_types = tuple(p.board_type for p in POC_PROFILES)
+        extra_by_board = {bt: self._extra_dirs_for_board(bt) for bt in board_types}
+        overrides_by_board = {
+            bt: tuple((v or None) for v in self.store.get_stock_override(bt))
+            for bt in board_types
+        }
+        hwids_by_board = self._current_hwids_by_board()
+        batch = discover_all_stock_firmware(
+            board_types,
+            steamvr_dir=self.steamvr.steamvr_dir if self.steamvr else None,
+            extra_dirs_by_board=extra_by_board,
+            overrides_by_board=overrides_by_board,
+            hwids_by_board=hwids_by_board,
+        )
+        for bt, sel in batch.items():
+            self.stock_cache[bt] = sel
+            self._stock_hwids_used[bt] = hwids_by_board.get(bt)
             if sel.is_complete and sel.app_fw and sel.ice40_fw:
                 self.store.record_stock_hashes(
-                    profile.board_type,
+                    bt,
                     sel.app_fw.raw_crc32,
                     sel.app_fw.file_sha256,
                     sel.ice40_fw.file_sha256,
                 )
-        self._refresh_advanced_stock_labels()
+        self._refresh_advanced_stock_labels(render_home=render_home)
 
     def _refresh_advanced_stock_labels(self, *, render_home: bool = True) -> None:
         self.advanced_view.update_steamvr_and_stock(
@@ -645,9 +714,10 @@ class MainWindow(QMainWindow):
         if render_home:
             self._render_home()
 
-    def _refresh_advanced_build_cards(self) -> None:
+    def _refresh_advanced_build_cards(self, *, render_home: bool = True) -> None:
         self.advanced_view.update_build_cards(store=self.store, upstream=self.upstream_status)
-        self._render_home()
+        if render_home:
+            self._render_home()
 
     def _pick_steamvr_dir(self) -> None:
         if self.busy or self._in_modal_action:
@@ -686,7 +756,15 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
-        info = inspect_fw_file(Path(file_path))
+        try:
+            info = inspect_fw_file(Path(file_path))
+        except OSError as exc:
+            QMessageBox.critical(
+                self,
+                "파일 읽기 오류",
+                f"선택한 펌웨어 파일을 읽지 못했습니다:\n{exc}",
+            )
+            return
         if not info.is_valid or len(info.footers) != 1 or info.target != target:
             QMessageBox.critical(
                 self,
@@ -712,6 +790,15 @@ class MainWindow(QMainWindow):
                 )
                 return
         if target == TARGET_ICE40:
+            leaf_lower = Path(file_path).name.lower()
+            if any(tok in leaf_lower for tok in ("corelv", "indexhmd")):
+                QMessageBox.critical(
+                    self,
+                    "HMD 전용 FPGA 차단",
+                    f"선택한 파일({Path(file_path).name})은 유선 HMD 전용(corelv/indexhmd) 비트스트림입니다.\n"
+                    "핀맵 불일치 방지를 위해 트래커/컨트롤러 순정 FPGA로 지정할 수 없습니다.",
+                )
+                return
             if info.is_aurora:
                 QMessageBox.critical(
                     self,
@@ -755,14 +842,21 @@ class MainWindow(QMainWindow):
             self.btn_check_updates.setText("확인 중...")
             self.append_log("GitHub에서 Borealis 원본 커밋 · Aurora 릴리스 · 프로그램 최신 버전을 확인 중...")
 
-        self._update_check_worker = UpdateCheckWorker(
+        worker = UpdateCheckWorker(
             self.store,
             silent=silent,
             check_upstream=check_upstream,
             check_app=check_app,
         )
-        self._update_check_worker.finished_check.connect(self._on_update_check_finished)
-        self._update_check_worker.start()
+        self._update_check_worker = worker
+        worker.finished_check.connect(self._on_update_check_finished)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_update_check_worker", None)
+            if self._update_check_worker is w
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_update_check_finished(self, outcome: UpdateCheckOutcome) -> None:
         self.btn_check_updates.setText("업데이트 확인")
@@ -877,8 +971,17 @@ class MainWindow(QMainWindow):
                 self._poll_timer.start()
             return
 
-        self._stop_and_wait_scan()
+        if not self._stop_and_wait_scan():
+            QMessageBox.warning(
+                self,
+                "USB 스캔 대기 중",
+                "진행 중인 USB 장치 조회가 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.",
+            )
+            self._poll_timer.start()
+            return
         self._set_busy(True, lock_reason="앱 업데이트 중")
+        self._focus_target_summary = f"{APP_DISPLAY_NAME} {rel.tag_name}"
+        self._focus_radio_note = ""
         self.progress_view.reset_logs()
         self.stack.setCurrentIndex(_PAGE_PROGRESS)
         self.progress_view.apply_state(
@@ -890,12 +993,19 @@ class MainWindow(QMainWindow):
         )
         self.append_log(f"=== {APP_DISPLAY_NAME} {rel.tag_name} 자동 업데이트 시작 ===")
 
-        self._app_update_worker = AppUpdateDownloadWorker(self.paths, rel)
-        self._app_update_worker.log_line.connect(self.append_log)
-        self._app_update_worker.progress.connect(self._on_prepare_progress)
-        self._app_update_worker.succeeded.connect(self._on_app_update_downloaded)
-        self._app_update_worker.failed.connect(self._on_app_update_failed)
-        self._app_update_worker.start()
+        worker = AppUpdateDownloadWorker(self.paths, rel)
+        self._app_update_worker = worker
+        worker.log_line.connect(self.append_log)
+        worker.progress.connect(self._on_prepare_progress)
+        worker.succeeded.connect(self._on_app_update_downloaded)
+        worker.failed.connect(self._on_app_update_failed)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_app_update_worker", None)
+            if self._app_update_worker is w
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_app_update_downloaded(self, staged: StagedAppUpdate) -> None:
         self.progress_view.set_progress(f"{staged.release.tag_name} 검증 완료 — 재시작 적용 중...", 100)
@@ -942,13 +1052,22 @@ class MainWindow(QMainWindow):
             return
         snap = entry.snapshot
         self._in_modal_action = True
-        self._stop_and_wait_scan()
+        if not self._stop_and_wait_scan():
+            self._in_modal_action = False
+            self._poll_timer.start()
+            QMessageBox.warning(
+                self,
+                "USB 스캔 대기 중",
+                "진행 중인 USB 장치 조회가 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.",
+            )
+            return
         self._set_busy(True, lock_reason="캘리브레이션 백업 중")
         try:
             with WatchmanClient.open(snap.usb_path or entry.usb_device.primary_path, snap.serial) as cli:
                 comp, text = cli.read_stored_config()
             sha = hashlib.sha256(comp).hexdigest()
             ts = time.strftime("%Y%m%d-%H%M%S")
+            self.paths.backups_dir.mkdir(parents=True, exist_ok=True)
             safe_sn = "".join(c if c.isalnum() or c in "-_" else "_" for c in snap.serial)
             z_path = self.paths.backups_dir / f"{safe_sn}_{ts}.stored_conf.zlib"
             j_path = self.paths.backups_dir / f"{safe_sn}_{ts}.stored_conf.json"
@@ -987,36 +1106,53 @@ class MainWindow(QMainWindow):
         *,
         force_rebuild: bool = False,
         chained_from_swap: bool = False,
+        board_types: tuple[str, ...] | None = None,
     ) -> None:
         if not chained_from_swap and (self.busy or self._in_modal_action):
             return
-        all_boards_label = " · ".join(p.display_name for p in POC_PROFILES)
+        targets = board_types or tuple(p.board_type for p in POC_PROFILES)
+        boards_label = " · ".join(ALL_PROFILES[bt].display_name for bt in targets if bt in ALL_PROFILES)
         if not chained_from_swap:
-            self._stop_and_wait_scan()
+            if not self._stop_and_wait_scan():
+                self._poll_timer.start()
+                QMessageBox.warning(
+                    self,
+                    "USB 스캔 대기 중",
+                    "진행 중인 USB 장치 조회가 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.",
+                )
+                return
+            self._focus_target_summary = f"{boards_label}용 네이티브 빌드 및 FPGA 검증"
+            self._focus_radio_note = ""
             self._set_busy(True, lock_reason="펌웨어 준비 중")
             self.progress_view.reset_logs()
             self.stack.setCurrentIndex(_PAGE_PROGRESS)
             self.progress_view.apply_state(
                 make_preparing_focus_state(
                     headline="Borealis + Aurora 최신 펌웨어 준비 중",
-                    target_summary=f"{all_boards_label}용 네이티브 빌드 및 FPGA 검증",
+                    target_summary=self._focus_target_summary,
                     will_chain_swap=False,
                 )
             )
-        self.append_log("=== Borealis 최신 Pull & 네이티브 빌드 시작 ===")
+        self.append_log(f"=== Borealis 최신 Pull & 네이티브 빌드 시작 ({', '.join(targets)}) ===")
 
-        targets = tuple(p.board_type for p in POC_PROFILES)
-        self._build_worker = SyncAndBuildWorker(
+        worker = SyncAndBuildWorker(
             self.paths,
             self.store,
             targets,
             force_rebuild=force_rebuild,
         )
-        self._build_worker.log_line.connect(self.append_log)
-        self._build_worker.progress.connect(self._on_prepare_progress)
-        self._build_worker.succeeded.connect(self._on_build_succeeded)
-        self._build_worker.failed.connect(self._on_prepare_failed)
-        self._build_worker.start()
+        self._build_worker = worker
+        worker.log_line.connect(self.append_log)
+        worker.progress.connect(self._on_prepare_progress)
+        worker.succeeded.connect(self._on_build_succeeded)
+        worker.failed.connect(self._on_prepare_failed)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_build_worker", None)
+            if self._build_worker is w
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_build_succeeded(self, outcome: SyncAndBuildOutcome) -> None:
         if self.upstream_status is not None:
@@ -1035,6 +1171,8 @@ class MainWindow(QMainWindow):
                 local_aurora_sha256=outcome.aurora.asset_sha256,
                 aurora_update_available=(not aur_match) if self.upstream_status.remote_aurora else False,
             )
+        # Re-scan stock cache so VIVE Tracker 2.0 picks up newly synced `aurora-vive2.fw` v2.26 fallback
+        self._refresh_steamvr_and_stock(render_home=False)
         self._refresh_advanced_build_cards()
 
         if self._pending_chained_swap is not None:
@@ -1044,7 +1182,9 @@ class MainWindow(QMainWindow):
             self._launch_swap_worker(req)
             return
 
-        all_boards_label = " · ".join(p.display_name for p in POC_PROFILES)
+        built_boards_label = " · ".join(
+            ALL_PROFILES[bt].display_name for bt in outcome.artifacts if bt in ALL_PROFILES
+        ) or " · ".join(p.display_name for p in POC_PROFILES)
         self.progress_view.apply_state(
             make_done_focus_state(
                 headline="Borealis + Aurora 펌웨어 준비 완료",
@@ -1052,7 +1192,7 @@ class MainWindow(QMainWindow):
                     f"커밋 {outcome.source.commit.short_sha} 및 Aurora {outcome.aurora.tag_name} 검증을 마쳤습니다. "
                     "이제 홈 화면에서 원하는 기기에 바로 적용할 수 있습니다."
                 ),
-                target_summary=f"{all_boards_label} 준비 완료",
+                target_summary=f"{built_boards_label} 준비 완료",
                 can_flash_another=False,
             )
         )
@@ -1076,7 +1216,16 @@ class MainWindow(QMainWindow):
             return
         profile = ALL_PROFILES[board_type]
         if not chained_from_swap:
-            self._stop_and_wait_scan()
+            if not self._stop_and_wait_scan():
+                self._poll_timer.start()
+                QMessageBox.warning(
+                    self,
+                    "USB 스캔 대기 중",
+                    "진행 중인 USB 장치 조회가 종료되지 않았습니다. 잠시 후 다시 시도해 주세요.",
+                )
+                return
+            self._focus_target_summary = f"{profile.display_name} 순정 펌웨어 (Nyabsi 고정 커밋)"
+            self._focus_radio_note = ""
             self._set_busy(True, lock_reason="순정 펌웨어 준비 중")
             self.progress_view.reset_logs()
             self.stack.setCurrentIndex(_PAGE_PROGRESS)
@@ -1089,12 +1238,19 @@ class MainWindow(QMainWindow):
             )
         self.append_log(f"=== {profile.display_name} 순정 펌웨어 다운로드 시작 ===")
 
-        self._stock_worker = StockDownloadWorker(self.paths, board_type)
-        self._stock_worker.log_line.connect(self.append_log)
-        self._stock_worker.progress.connect(self._on_prepare_progress)
-        self._stock_worker.succeeded.connect(self._on_stock_download_succeeded)
-        self._stock_worker.failed.connect(self._on_prepare_failed)
-        self._stock_worker.start()
+        worker = StockDownloadWorker(self.paths, board_type)
+        self._stock_worker = worker
+        worker.log_line.connect(self.append_log)
+        worker.progress.connect(self._on_prepare_progress)
+        worker.succeeded.connect(self._on_stock_download_succeeded)
+        worker.failed.connect(self._on_prepare_failed)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_stock_worker", None)
+            if self._stock_worker is w
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_stock_download_succeeded(self, res: StockDumpSyncResult) -> None:
         ov_app, ov_ice = self.store.get_stock_override(res.board_type)
@@ -1225,7 +1381,14 @@ class MainWindow(QMainWindow):
             "profile_name": profile.display_name,
         }
 
-        self._stop_and_wait_scan()
+        if not self._stop_and_wait_scan():
+            self._poll_timer.start()
+            QMessageBox.warning(
+                self,
+                "USB 스캔 대기 중",
+                "진행 중인 USB 장치 조회가 종료되지 않아 플래싱을 시작하지 않았습니다. 잠시 후 다시 시도해 주세요.",
+            )
+            return
         self.progress_view.reset_logs()
         self.stack.setCurrentIndex(_PAGE_PROGRESS)
         self._focus_target_summary = f"{readiness.selected_title}  (S/N {entry.serial})"
@@ -1236,11 +1399,14 @@ class MainWindow(QMainWindow):
         if will_auto_prepare:
             self._pending_chained_swap = swap_req
             self._set_busy(True, lock_reason="펌웨어 준비 중")
-            prep_headline = (
-                "1단계: 최신 Borealis + Aurora 펌웨어 준비 중"
-                if target_mode == "borealis"
-                else f"1단계: {profile.display_name} 순정 펌웨어 준비 중"
-            )
+            if target_mode == "borealis":
+                prep_headline = (
+                    "1단계: 최신 Borealis + Valve CB132 v2.26 펌웨어 준비 중"
+                    if profile.requires_unpatched_fpga_for_sleep
+                    else "1단계: 최신 Borealis + Aurora 펌웨어 준비 중"
+                )
+            else:
+                prep_headline = f"1단계: {profile.display_name} 순정 펌웨어 준비 중"
             self.progress_view.apply_state(
                 make_preparing_focus_state(
                     headline=prep_headline,
@@ -1250,7 +1416,12 @@ class MainWindow(QMainWindow):
                 )
             )
             if target_mode == "borealis":
-                self._start_sync_and_build(force_rebuild=False, chained_from_swap=True)
+                # Build ONLY the selected target board during one-click chained swap (~65% faster + fault-isolated)
+                self._start_sync_and_build(
+                    force_rebuild=False,
+                    chained_from_swap=True,
+                    board_types=(bt,),
+                )
             else:
                 self._start_download_stock(bt, chained_from_swap=True)
             return
@@ -1317,7 +1488,11 @@ class MainWindow(QMainWindow):
         self._current_swap_total = 6
         self._current_swap_title = "플래싱 시작 준비 중..."
 
-        self._stop_and_wait_scan()
+        if not self._stop_and_wait_scan():
+            self._on_swap_failed(
+                "백그라운드 USB 장치 조회 스레드가 종료되지 않아 안전을 위해 플래싱을 중단했습니다."
+            )
+            return
         self._set_busy(True, lock_reason="플래싱 진행 중")
         self.stack.setCurrentIndex(_PAGE_PROGRESS)
         self.progress_view.apply_state(
@@ -1329,13 +1504,20 @@ class MainWindow(QMainWindow):
         )
         self.append_log(f"=== 선별 스왑 시작: {self._focus_target_summary} → {target_mode} ===")
 
-        self._swap_worker = SwapWorker(self.paths, self.store, self.steamvr, plan)
-        self._swap_worker.log_line.connect(self.append_log)
-        self._swap_worker.step_changed.connect(self._on_swap_step_changed)
-        self._swap_worker.lwu_progress.connect(self._on_swap_lwu_progress)
-        self._swap_worker.succeeded.connect(self._on_swap_succeeded)
-        self._swap_worker.failed.connect(self._on_swap_failed)
-        self._swap_worker.start()
+        worker = SwapWorker(self.paths, self.store, self.steamvr, plan)
+        self._swap_worker = worker
+        worker.log_line.connect(self.append_log)
+        worker.step_changed.connect(self._on_swap_step_changed)
+        worker.lwu_progress.connect(self._on_swap_lwu_progress)
+        worker.succeeded.connect(self._on_swap_succeeded)
+        worker.failed.connect(self._on_swap_failed)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_swap_worker", None)
+            if self._swap_worker is w
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_swap_step_changed(self, cur: int, tot: int, title: str) -> None:
         self._current_swap_step = cur

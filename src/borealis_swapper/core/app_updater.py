@@ -29,6 +29,7 @@ from borealis_swapper.core.github_sync import (
     SyncError,
     _http_json,
     download_file_verified,
+    sha256_file,
 )
 
 _SEMVER_RE = re.compile(
@@ -135,13 +136,16 @@ try {
     while ([DateTime]::Now -lt $deadline) {
         $anyAlive = $false
         foreach ($wpid in $pidList) {
+            $proc = $null
             try {
                 $proc = [System.Diagnostics.Process]::GetProcessById($wpid)
                 if ($null -ne $proc -and -not $proc.HasExited) {
                     $anyAlive = $true
                     break
                 }
-            } catch {}
+            } catch {} finally {
+                if ($null -ne $proc) { $proc.Dispose() }
+            }
         }
         if (-not $anyAlive) { break }
         [System.Threading.Thread]::Sleep(250)
@@ -456,6 +460,7 @@ def _parse_release_item(rel: dict) -> tuple[SemVer, AppReleaseInfo] | None:
     exe_url: str | None = None
     exe_size = 0
     exe_sha: str | None = None
+    exe_exact_match = False
     checksum_url: str | None = None
 
     for asset in rel.get("assets", []):
@@ -466,15 +471,20 @@ def _parse_release_item(rel: dict) -> tuple[SemVer, AppReleaseInfo] | None:
         if not name or not _is_trusted_github_url(url):
             continue
         lower = name.lower()
-        if lower == APP_RELEASE_ASSET_NAME.lower() or (lower.endswith(".exe") and "borealis" in lower):
+        is_exact_exe = lower == APP_RELEASE_ASSET_NAME.lower()
+        is_fallback_exe = lower.endswith(".exe") and "borealis" in lower
+        if is_exact_exe or (is_fallback_exe and not exe_exact_match):
             exe_name = name
             exe_url = url
             exe_size = int(asset.get("size") or 0)
+            exe_sha = None
             digest_field = str(asset.get("digest") or "")
             if digest_field.startswith("sha256:"):
                 cand_sha = digest_field.split(":", 1)[1].strip().lower()
                 if _SHA256_HEX_RE.match(cand_sha):
                     exe_sha = cand_sha
+            if is_exact_exe:
+                exe_exact_match = True
         elif lower == APP_CHECKSUM_ASSET_NAME.lower():
             checksum_url = url
 
@@ -502,9 +512,21 @@ def _parse_release_item(rel: dict) -> tuple[SemVer, AppReleaseInfo] | None:
 def check_app_update(
     *,
     current_version: str = __version__,
-    include_prerelease: bool = False,
+    include_prerelease: bool | None = None,
 ) -> AppUpdateStatus:
-    """Query GitHub Releases for `BorealisSwapper` and check if a newer release is available."""
+    """Query GitHub Releases for `BorealisSwapper` and check if a newer release is available.
+
+    Channel policy:
+      - Stable builds (`2.1.0`) track stable releases only when `include_prerelease is None`.
+      - Prerelease builds (`2.2.0-beta.1`) automatically include prereleases so beta testers
+        receive beta/RC fixes and cleanly graduate when the final stable release ships.
+    """
+    curr_ver = parse_semver(current_version)
+    allow_prerelease = (
+        bool(curr_ver is not None and curr_ver.is_prerelease)
+        if include_prerelease is None
+        else bool(include_prerelease)
+    )
     try:
         raw_releases = _http_json(f"{APP_API_BASE}/releases?per_page=15")
     except SyncError as exc:
@@ -519,7 +541,7 @@ def check_app_update(
         if parsed is None:
             continue
         ver, info = parsed
-        if info.prerelease and not include_prerelease:
+        if info.prerelease and not allow_prerelease:
             continue
         candidates.append((ver, info))
 
@@ -613,9 +635,10 @@ def download_and_verify_app_update(
 
     need_download = True
     if staged_path.is_file():
-        cached_bytes = staged_path.read_bytes()
-        cached_sha = hashlib.sha256(cached_bytes).hexdigest().lower()
-        if cached_sha == expected_sha and cached_bytes[:2] == b"MZ":
+        with staged_path.open("rb") as fh:
+            cached_magic = fh.read(2)
+        cached_sha = sha256_file(staged_path) if cached_magic == b"MZ" else ""
+        if cached_magic == b"MZ" and cached_sha == expected_sha:
             need_download = False
         else:
             staged_path.unlink(missing_ok=True)
@@ -788,8 +811,8 @@ def launch_windows_self_update(
     if not _is_dir_writable(exe_path.parent):
         raise AppUpdateError(f"실행 파일 폴더에 쓰기 권한이 없습니다: {exe_path.parent}")
 
-    # Re-verify SHA-256 right before spawning updater (TOCTOU defense)
-    actual_sha = hashlib.sha256(staged.staged_exe_path.read_bytes()).hexdigest().lower()
+    # Re-verify SHA-256 right before spawning updater (TOCTOU defense, streaming read)
+    actual_sha = sha256_file(staged.staged_exe_path)
     if actual_sha != staged.sha256.lower():
         raise AppUpdateError("업데이트 직전 스테이징 파일의 SHA-256 검증에 실패했습니다.")
 

@@ -167,6 +167,7 @@ class RawHidEntry:
     interface_number: int
     path: str
     usage_page: int = 0
+    physical_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -242,6 +243,8 @@ def _physical_device_key(entry: RawHidEntry) -> str:
     """Group multiple HID interfaces of one physical USB device into a single key."""
     if is_unique_serial(entry.serial):
         return f"{entry.vid:04x}:{entry.pid:04x}:{entry.serial.strip()}"
+    if entry.physical_id:
+        return f"{entry.vid:04x}:{entry.pid:04x}:{entry.physical_id.lower()}"
     # Non-unique/missing serial: NEVER collapse distinct paths blindly.
     norm = entry.path.lower()
     m = re.sub(r"&mi_[0-9a-f]{2}", "", norm)
@@ -364,8 +367,10 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
             try:
                 real = os.path.realpath(f"{h}/device/..")
                 iface = int(real.rsplit(".", 1)[-1])
+                phys_id = os.path.realpath(f"{h}/device/../..")
             except (ValueError, OSError):
                 iface = 0
+                phys_id = ""
             entries.append(
                 RawHidEntry(
                     vid=vid,
@@ -375,6 +380,7 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
                     manufacturer_string="",
                     interface_number=iface,
                     path="/dev/" + os.path.basename(h),
+                    physical_id=phys_id,
                 )
             )
         return entries
@@ -411,11 +417,97 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
     return out
 
 
+def _detect_windows_processes_toolhelp() -> set[str] | None:
+    """Fast (<1.5ms) zero-subprocess Windows process enumeration via CreateToolhelp32Snapshot."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        th32cs_snapprocess = 0x00000002
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+        if not snap or snap == invalid_handle:
+            return None
+        names: set[str] = set()
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                return None
+            while True:
+                exe = str(entry.szExeFile).strip().lower()
+                if exe:
+                    names.add(exe)
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+        finally:
+            kernel32.CloseHandle(snap)
+        return names
+    except Exception:
+        return None
+
+
+def _parse_linux_ps_comm_args(stdout: str) -> set[str]:
+    """Extract both `comm` and full argv[0] basename so >15-char Linux process names match."""
+    running: set[str] = set()
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        comm = parts[0].strip().lower()
+        if comm:
+            running.add(comm)
+        if len(parts) > 1:
+            args_str = parts[1].strip()
+            if args_str:
+                argv0 = args_str.split(None, 1)[0].strip().strip("[]").lstrip("-").rstrip(":")
+                if argv0:
+                    base = os.path.basename(argv0).lower()
+                    if base:
+                        running.add(base)
+    return running
+
+
 def detect_running_steamvr_processes() -> tuple[str, ...]:
     """Detect competing SteamVR/Watchman processes. Fails CLOSED on subprocess/OS errors."""
     found: list[str] = []
     try:
         if sys.platform.startswith("win"):
+            win_names = _detect_windows_processes_toolhelp()
+            if win_names is not None:
+                for name in STEAMVR_WINDOWS_PROCESSES:
+                    if name in win_names:
+                        found.append(name)
+                return tuple(found)
+            # Fallback to `tasklist` only if Toolhelp32 API unexpectedly fails
             cp = subprocess.run(
                 ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True,
@@ -433,7 +525,7 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
                     found.append(name)
         else:
             cp = subprocess.run(
-                ["ps", "-eo", "comm"],
+                ["ps", "-eo", "comm=,args="],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -442,7 +534,7 @@ def detect_running_steamvr_processes() -> tuple[str, ...]:
             )
             if cp.returncode != 0:
                 return (PROCESS_CHECK_FAILED_SENTINEL,)
-            running = {line.strip().lower() for line in cp.stdout.splitlines()}
+            running = _parse_linux_ps_comm_args(cp.stdout)
             for name in STEAMVR_LINUX_PROCESSES:
                 if name in running:
                     found.append(name)

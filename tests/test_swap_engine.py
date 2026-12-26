@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from borealis_swapper.config import AppPaths
 from borealis_swapper.core.device_db import classify_hwid
@@ -1007,17 +1009,19 @@ class TestSwapEngine(unittest.TestCase):
 
         # 1) Stock(v2.19) -> Borealis + CB132 v2.26 (app first, then ice40!)
         logs: list[str] = []
-        res_b = engine.execute_swap(
-            SwapPlan(
-                target_mode="borealis",
-                board_type="vive_tracker",
-                ice40_fw_path=cb132_v226_fw,
-                app_fw_path=borealis_v2_fw,
-                commit_sha="bcee7b0abc55285e70329fcc818c3b054cdb5446",
-                aurora_tag="v0.0.1-fpga",
-            ),
-            log=logs.append,
-        )
+        v226_sha = hashlib.sha256(cb132_v226_fw.read_bytes()).hexdigest()
+        with patch("borealis_swapper.core.swap_engine.VIVE_TRACKER_2_SLEEP_FPGA_SHA256", v226_sha):
+            res_b = engine.execute_swap(
+                SwapPlan(
+                    target_mode="borealis",
+                    board_type="vive_tracker",
+                    ice40_fw_path=cb132_v226_fw,
+                    app_fw_path=borealis_v2_fw,
+                    commit_sha="bcee7b0abc55285e70329fcc818c3b054cdb5446",
+                    aurora_tag="v0.0.1-fpga",
+                ),
+                log=logs.append,
+            )
         self.assertTrue(res_b.success)
         self.assertEqual([t[0] for t in state.flashed_targets], ["application", "ice40"])
         self.assertEqual(res_b.verdict.mode, "borealis_aurora")
@@ -1044,6 +1048,92 @@ class TestSwapEngine(unittest.TestCase):
         self.assertFalse(res_s.verdict.power_saving_active)
         self.assertEqual(res_s.post_snapshot.version_report.fpga_version, 0x0213)
         self.assertEqual(res_s.verdict.radio_kind, "doorman")
+
+    def test_lingering_bootloader_after_stage_a_is_debounced_without_false_abort(self) -> None:
+        """P0-2 regression: 2-3 polls of lingering 28DE:2301 after lwu exits MUST NOT cause false abort."""
+        state = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        linger = {"polls": 0}
+
+        def interlock_with_linger() -> InterlockReport:
+            rep = state.interlock()
+            if linger["polls"] > 0:
+                linger["polls"] -= 1
+                if linger["polls"] == 0:
+                    state.mode = "ready_app"
+            return rep
+
+        def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=application" in cmd:
+                state.flashed_targets.append(("application", fw_path))
+                state.app_crc = info.raw_crc32 or 0
+                state.is_borealis = info.is_borealis_app
+                # Simulate 3 lingering 28DE:2301 polls before USB re-enumerates as 28DE:2300
+                state.mode = "ready_bootloader"
+                linger["polls"] = 3
+            elif "--target=ice40" in cmd:
+                state.flashed_targets.append(("ice40", fw_path))
+                state.aurora_design = info.aurora_design if info.is_aurora else None
+                state.mode = "ready_app"
+            return 0, "Successfully updated firmware"
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=interlock_with_linger,
+            client_factory=lambda _p, _s: _MockWatchmanClient(state),  # type: ignore[arg-type,return-value]
+            lwu_runner=lwu_runner,
+            sleep_fn=lambda _s: None,
+        )
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+            ),
+            log=lambda _m: None,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual([t[0] for t in state.flashed_targets], ["application", "ice40"])
+        self.assertEqual(linger["polls"], 0)
+
+    def test_stale_target_hid_path_falls_back_to_fresh_enumerated_path(self) -> None:
+        """P1-4 regression: dead plan.target_hid_path is ignored when absent from fresh target_dev."""
+        state = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        opened: list[str] = []
+
+        def cf(path: str, _s: str) -> _MockWatchmanClient:
+            opened.append(path)
+            if path != "mock://dev0":
+                raise OSError(f"Dead stale HID path: {path}")
+            return _MockWatchmanClient(state)
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=state.interlock,
+            client_factory=cf,  # type: ignore[arg-type]
+            lwu_runner=self._make_engine(state).lwu_runner,
+            sleep_fn=lambda _s: None,
+        )
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+                target_device_key=f"28de:2300:{state.serial}",
+                target_hid_path="mock://stale_dead_path",
+            ),
+            log=lambda _m: None,
+        )
+        self.assertTrue(res.success)
+        self.assertNotIn("mock://stale_dead_path", opened)
+        self.assertTrue(all(p == "mock://dev0" for p in opened))
 
 
 if __name__ == "__main__":

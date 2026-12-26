@@ -13,8 +13,12 @@ def set_windows_app_id(app_id: str = "IchiyaLuna.BorealisSwapper.2") -> None:
         return
     try:
         import ctypes
+        from ctypes import wintypes
 
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
     except Exception:
         pass
 
@@ -74,4 +78,4 @@ def open_local_folder(path: Path) -> None:
     if sys.platform.startswith("win"):
         os.startfile(p)  # type: ignore[attr-defined]
     else:
-        subprocess.Popen(["xdg-open", p])
+        subprocess.Popen(["xdg-open", p], start_new_session=True)

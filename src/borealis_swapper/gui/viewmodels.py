@@ -693,6 +693,7 @@ def evaluate_action_readiness(
     remote_sha, _remote_short = _remote_commit_sha(store, upstream)
     snap = selected_entry.snapshot
     verdict = selected_entry.verdict
+    local_build_sha = str(latest_b.get("commit_sha") or "").lower() if latest_b else ""
     device_borealis_outdated = False
     if snap is not None and verdict is not None and snap.is_borealis:
         inst_sha = (verdict.installed_commit_sha or "").lower()
@@ -700,34 +701,36 @@ def evaluate_action_readiness(
             device_borealis_outdated = True
         elif inst_sha and remote_sha and inst_sha != remote_sha.lower():
             device_borealis_outdated = True
-        elif inst_sha and latest_b and str(latest_b.get("commit_sha") or "").lower() != inst_sha:
+        elif inst_sha and local_build_sha and local_build_sha != inst_sha:
             device_borealis_outdated = True
 
+    # Always pull & build fresh whenever local build/Aurora is missing OR behind upstream master,
+    # regardless of whether the target device currently runs Stock, Borealis, or Bootloader.
+    upstream_ahead_of_local = bool(
+        (upstream is not None and upstream.any_update_available)
+        or (remote_sha and local_build_sha != remote_sha.lower())
+    )
     borealis_needs_auto_prepare = has_lwu and (
-        not borealis_files_ready
-        or (
-            upstream is not None
-            and upstream.any_update_available
-            and device_borealis_outdated
-            and (
-                not latest_b
-                or str(latest_b.get("commit_sha") or "").lower() != remote_sha.lower()
-            )
-        )
+        (not borealis_files_ready) or upstream_ahead_of_local
     )
 
     if not has_lwu:
         borealis_btn_text = "Borealis 절전 펌웨어 적용"
     elif is_bl:
-        borealis_btn_text = (
-            "Borealis로 안전 복구" if borealis_files_ready else "Borealis 준비 후 안전 복구"
-        )
+        if not borealis_files_ready:
+            borealis_btn_text = "Borealis 준비 후 안전 복구"
+        elif borealis_needs_auto_prepare:
+            borealis_btn_text = "최신 Borealis 빌드 후 안전 복구"
+        else:
+            borealis_btn_text = "Borealis로 안전 복구"
     elif device_borealis_outdated:
         borealis_btn_text = (
-            "Borealis 최신 버전으로 업데이트"
-            if not borealis_needs_auto_prepare
-            else "최신 Borealis 빌드 후 업데이트"
+            "최신 Borealis 빌드 후 업데이트"
+            if borealis_needs_auto_prepare
+            else "Borealis 최신 버전으로 업데이트"
         )
+    elif borealis_needs_auto_prepare and borealis_files_ready:
+        borealis_btn_text = "최신 Borealis 빌드 후 적용"
     elif borealis_files_ready:
         borealis_btn_text = "Borealis 절전 펌웨어 적용"
     else:
@@ -777,10 +780,16 @@ def evaluate_action_readiness(
     elif is_bl and not stock_allowed_bl:
         summary = "Bootloader 복구 모드: 실제 기종을 선택한 뒤 'Borealis로 안전 복구'를 진행하세요."
         tone = "warn"
-    elif borealis_files_ready and stock_files_ready:
+    elif borealis_files_ready and not borealis_needs_auto_prepare and stock_files_ready:
         summary = f"{borealis_pair_label} 및 순정 펌웨어가 모두 준비되어 즉시 스왑할 수 있습니다."
         tone = "safe"
-    elif stock_needs_manual_setup and not borealis_files_ready:
+    elif borealis_files_ready and borealis_needs_auto_prepare and stock_files_ready:
+        summary = (
+            "GitHub 최신 Borealis/Aurora 업데이트가 있어 적용 시 자동 빌드 후 진행합니다 · "
+            "순정 복구는 즉시 가능합니다."
+        )
+        tone = "info"
+    elif stock_needs_manual_setup and (not borealis_files_ready or borealis_needs_auto_prepare):
         summary = (
             "Borealis 적용 클릭 시 최신 빌드 후 바로 진행합니다 · "
             "순정 복구는 SteamVR 폴더 재지정 또는 '순정 .fw 직접 지정'이 필요합니다."
@@ -792,10 +801,10 @@ def evaluate_action_readiness(
             "순정 복구에는 SteamVR 폴더 재지정 또는 '순정 .fw 직접 지정'이 필요합니다."
         )
         tone = "info"
-    elif not borealis_files_ready and not stock_files_ready:
-        summary = "원하는 버튼을 누르면 필요한 펌웨어 준비(빌드/다운로드) 후 스왑으로 자동 이어집니다."
+    elif (not borealis_files_ready or borealis_needs_auto_prepare) and not stock_files_ready:
+        summary = "원하는 버튼을 누르면 최신 펌웨어 준비(빌드/다운로드) 후 스왑으로 자동 이어집니다."
         tone = "info"
-    elif not borealis_files_ready:
+    elif not borealis_files_ready or borealis_needs_auto_prepare:
         summary = "순정 펌웨어 준비 완료 · Borealis 적용 클릭 시 최신 빌드 후 바로 진행합니다."
         tone = "info"
     else:

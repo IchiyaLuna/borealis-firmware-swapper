@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -54,9 +56,11 @@ class ConfirmSwapDialog(QDialog):
         clay.setContentsMargins(14, 12, 14, 12)
         clay.setSpacing(7)
 
-        lbl_dev = QLabel(f"<b>대상 기기:</b>  {device_title}  (S/N {serial})")
+        lbl_dev = QLabel(
+            f"<b>대상 기기:</b>  {html.escape(device_title)}  (S/N {html.escape(serial)})"
+        )
         lbl_dev.setWordWrap(True)
-        lbl_fw = QLabel(f"<b>적용 펌웨어:</b>  {firmware_summary}")
+        lbl_fw = QLabel(f"<b>적용 펌웨어:</b>  {html.escape(firmware_summary)}")
         lbl_fw.setWordWrap(True)
         clay.addWidget(lbl_dev)
         clay.addWidget(lbl_fw)
@@ -64,7 +68,7 @@ class ConfirmSwapDialog(QDialog):
         if radio_label:
             radio_row = QHBoxLayout()
             radio_row.setSpacing(8)
-            pill = StatusPill("라디오 유지됨", "info" if "Doorman" in radio_label else "muted")
+            pill = StatusPill("라디오 유지됨", "info" if "Doorman" in radio_label else "muted", parent=card)
             lbl_rad = QLabel(f"{radio_label} (교체하지 않고 그대로 보존됩니다)")
             lbl_rad.setObjectName("MutedText")
             lbl_rad.setWordWrap(True)
@@ -79,9 +83,10 @@ class ConfirmSwapDialog(QDialog):
             clay.addWidget(lbl_bak)
 
         if will_auto_prepare:
-            lbl_prep = QLabel(
-                f"• <b>자동 연쇄 진행:</b> {prepare_description or '필요한 펌웨어를 먼저 준비(빌드/다운로드)한 뒤 바로 플래싱으로 넘어갑니다.'}"
+            prep_text = html.escape(
+                prepare_description or "필요한 펌웨어를 먼저 준비(빌드/다운로드)한 뒤 바로 플래싱으로 넘어갑니다."
             )
+            lbl_prep = QLabel(f"• <b>자동 연쇄 진행:</b> {prep_text}")
             lbl_prep.setWordWrap(True)
             clay.addWidget(lbl_prep)
 

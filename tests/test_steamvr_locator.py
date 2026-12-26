@@ -10,8 +10,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from borealis_swapper.core.fw_format import pack_application_fw
+from borealis_swapper.core.fw_format import inspect_fw_file, pack_application_fw
 from borealis_swapper.core.steamvr_locator import (
+    discover_all_stock_firmware,
     discover_stock_firmware,
     parse_libraryfolders_vdf,
     resolve_steamvr_dir_selection,
@@ -342,6 +343,69 @@ class TestSteamVrLocator(unittest.TestCase):
             )
             sel = discover_stock_firmware("vive_tracker", steamvr_dir=svr)
             self.assertIsNone(sel.app_fw)
+
+    def test_ancestor_directory_keywords_do_not_poison_discovery_and_batch_scans_once(self) -> None:
+        """P0-1 & OPT-2 regression: C:/Users/Aurora/BorealisSwapper ancestor paths & 1x batch inspection."""
+        with tempfile.TemporaryDirectory() as td:
+            # Ancestor folders contain forbidden keywords ("Aurora", "BorealisSwapper", "Index")
+            svr = Path(td) / "Users" / "Aurora" / "BorealisSwapper" / "IndexLib" / "SteamVR"
+            wm3_dir = svr / "tools/lighthouse/firmware/watchman_v3"
+            lh_mf_dir = svr / "drivers/lighthouse/resources/firmware"
+            hmd_fw_dir = svr / "drivers/indexhmd/resources/firmware/fpga"
+            wm3_dir.mkdir(parents=True)
+            lh_mf_dir.mkdir(parents=True)
+            hmd_fw_dir.mkdir(parents=True)
+
+            (wm3_dir / "watchmanv3_app_20181109_v1541806442.fw").write_bytes(
+                pack_application_fw(make_fake_samg55_app_bin(b"HTC 2.0"), timestamp_epoch=1541806442)
+            )
+            (wm3_dir / "watchmanv3_fpga_20180123_v2_19.fw").write_bytes(
+                make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
+            )
+            # Internal HMD corelv MUST STILL be blocked even though ancestor dir hints are ignored!
+            (hmd_fw_dir / "ice40cm_corelv_20181219v2_26.fw").write_bytes(
+                make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
+            )
+            (lh_mf_dir / "manifest.vrfirmware").write_text(
+                json.dumps(
+                    {
+                        "jsonid": "vrfirmware",
+                        "0x84020006": {
+                            "Name": "hTC Tracker 2.0.0",
+                            "VRCBin": "tools/lighthouse/firmware/watchman_v3/watchmanv3_app_20181109_v1541806442.fw",
+                            "VRCArgs": "--target=application",
+                            "WatchmanFPGABin": "tools/lighthouse/firmware/watchman_v3/watchmanv3_fpga_20180123_v2_19.fw",
+                            "WatchmanFPGAArgs": "--target=ice40",
+                        },
+                        "0x84020007": {"Alias": "0x84020006"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            inspect_calls = 0
+            orig_inspect = inspect_fw_file
+
+            def spy_inspect(p: Path):
+                nonlocal inspect_calls
+                inspect_calls += 1
+                return orig_inspect(p)
+
+            with patch("borealis_swapper.core.steamvr_locator.inspect_fw_file", side_effect=spy_inspect):
+                batch = discover_all_stock_firmware(
+                    ("vive_tracker_ver3", "vive_tracker", "index_controller"),
+                    steamvr_dir=svr,
+                )
+            # Only 2 .fw files under scanned dirs -> parsed ONCE total across all 3 boards!
+            self.assertEqual(inspect_calls, 2)
+            v2_sel = batch["vive_tracker"]
+            self.assertTrue(v2_sel.is_complete)
+            self.assertEqual(v2_sel.source, "auto_steamvr")
+            assert v2_sel.app_fw and v2_sel.app_fw.path and v2_sel.ice40_fw and v2_sel.ice40_fw.path
+            self.assertEqual(v2_sel.app_fw.path.name, "watchmanv3_app_20181109_v1541806442.fw")
+            self.assertEqual(v2_sel.ice40_fw.path.name, "watchmanv3_fpga_20180123_v2_19.fw")
+            self.assertFalse(batch["vive_tracker_ver3"].is_complete)
+            self.assertFalse(batch["index_controller"].is_complete)
 
 
 if __name__ == "__main__":

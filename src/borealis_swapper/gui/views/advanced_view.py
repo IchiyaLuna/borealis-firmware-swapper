@@ -245,6 +245,7 @@ class AdvancedView(QWidget):
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(3000)
         self.log_view.setMinimumHeight(210)
         mono = QFont("Consolas" if sys.platform.startswith("win") else "Monospace", 8.8)
         self.log_view.setFont(mono)
@@ -334,7 +335,8 @@ class AdvancedView(QWidget):
             self.lbl_telemetry.setText("-")
             return
 
-        assert verdict is not None
+        if verdict is None:
+            verdict = store.resolve_installed_status(snap)
         self.lbl_verdict.setText(verdict.summary)
 
         remote_sha = ""

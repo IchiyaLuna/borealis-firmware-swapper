@@ -284,6 +284,16 @@ _WRONG_APP_HINTS_BY_BOARD: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_UNIVERSAL_WRONG_ICE40_HINTS: tuple[str, ...] = (
+    "aurora",
+    "borealis",
+    "hmd",
+    "indexhmd",
+    "corelv",
+    "dongle",
+    "base_station",
+)
+
 _WRONG_ICE40_HINTS_BY_BOARD: dict[str, tuple[str, ...]] = {
     "vive_tracker_ver3": (
         "knuckles",
@@ -309,6 +319,16 @@ _WRONG_ICE40_HINTS_BY_BOARD: dict[str, tuple[str, ...]] = {
         "vive_controller",
     ),
 }
+
+
+def _relative_match_path(path: Path, scan_root: Path | None) -> str:
+    """Return path relative to `scan_root` (or leaf filename) so unrelated ancestor dirs never match."""
+    if scan_root is not None:
+        try:
+            return path.resolve().relative_to(scan_root.resolve()).as_posix().lower()
+        except (OSError, ValueError):
+            pass
+    return path.name.lower()
 
 
 def _resolve_manifest_fw_path(steamvr_dir: Path, manifest_path: Path, raw_rel: str) -> Path | None:
@@ -351,13 +371,15 @@ def _resolve_manifest_fw_path(steamvr_dir: Path, manifest_path: Path, raw_rel: s
 
 def _resolve_vrfirmware_entry(data: dict[str, object], key: str) -> dict[str, object] | None:
     """Resolve SteamVR `.vrfirmware` HWID entry following `Alias` chains with cycle protection."""
-    cur_key = key
+    lower_map = {k.lower(): k for k in data if isinstance(k, str)}
+    cur_key = lower_map.get(key.lower(), key)
     override_name: str | None = None
     visited: set[str] = set()
     for _ in range(8):
-        if cur_key in visited:
+        cur_low = cur_key.lower()
+        if cur_low in visited:
             return None
-        visited.add(cur_key)
+        visited.add(cur_low)
         entry = data.get(cur_key)
         if not isinstance(entry, dict):
             return None
@@ -365,7 +387,8 @@ def _resolve_vrfirmware_entry(data: dict[str, object], key: str) -> dict[str, ob
             override_name = str(entry["Name"])
         alias = entry.get("Alias")
         if isinstance(alias, str) and alias.strip():
-            cur_key = alias.strip()
+            raw_alias = alias.strip()
+            cur_key = lower_map.get(raw_alias.lower(), raw_alias)
             continue
         if override_name and not entry.get("Name"):
             merged = dict(entry)
@@ -381,11 +404,57 @@ def _args_match_target(args_raw: object, expected_flag: str, bin_path: str) -> b
     return bin_path.lower().endswith(".fw")
 
 
+def _load_steamvr_manifests(steamvr_dir: Path) -> list[tuple[Path, dict[str, object]]]:
+    """Load and parse all `.vrfirmware` JSON manifests under `steamvr_dir` once."""
+    loaded: list[tuple[Path, dict[str, object]]] = []
+    search_roots = (
+        steamvr_dir / "drivers",
+        steamvr_dir / "tools/lighthouse/firmware",
+    )
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for mf in sorted(root.rglob("*.vrfirmware")):
+            try:
+                raw_text = mf.read_text(encoding="utf-8", errors="replace")
+                data = json.loads(raw_text)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict):
+                loaded.append((mf, data))
+    return loaded
+
+
+def _inspect_fw_cached(
+    fw_file: Path,
+    fw_cache: dict[Path, FirmwareInfo | None] | None = None,
+    *,
+    max_size: int = 512 * 1024,
+) -> FirmwareInfo | None:
+    try:
+        rp = fw_file.resolve()
+    except OSError:
+        rp = fw_file
+    if fw_cache is not None and rp in fw_cache:
+        return fw_cache[rp]
+    info: FirmwareInfo | None = None
+    try:
+        if fw_file.stat().st_size <= max_size:
+            info = inspect_fw_file(fw_file)
+    except OSError:
+        info = None
+    if fw_cache is not None:
+        fw_cache[rp] = info
+    return info
+
+
 def _collect_manifest_firmware_hits(
     steamvr_dir: Path,
     profile: BoardProfile,
     *,
     hwid: int | None = None,
+    manifests: list[tuple[Path, dict[str, object]]] | None = None,
+    fw_cache: dict[Path, FirmwareInfo | None] | None = None,
 ) -> ManifestFirmwareHits:
     """Parse SteamVR `.vrfirmware` JSON manifests with strict HWID-entry separation."""
     app_paths: set[Path] = set()
@@ -395,92 +464,78 @@ def _collect_manifest_firmware_hits(
     ev_candidate_apps: set[Path] = set()
     non_ev_apps: set[Path] = set()
 
-    search_roots = (
-        steamvr_dir / "drivers",
-        steamvr_dir / "tools/lighthouse/firmware",
-    )
-    for root in search_roots:
-        if not root.is_dir():
-            continue
-        for mf in root.rglob("*.vrfirmware"):
-            try:
-                raw_text = mf.read_text(encoding="utf-8", errors="replace")
-                data = json.loads(raw_text)
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
-                continue
+    loaded_manifests = _load_steamvr_manifests(steamvr_dir) if manifests is None else manifests
+    for mf, data in loaded_manifests:
+        hwid_keys = [k for k in data if isinstance(k, str) and _HWID_KEY_RE.match(k)]
+        is_native_vrfirmware = str(data.get("jsonid", "")).lower() == "vrfirmware" or bool(hwid_keys)
 
-            hwid_keys = [k for k in data if isinstance(k, str) and _HWID_KEY_RE.match(k)]
-            is_native_vrfirmware = str(data.get("jsonid", "")).lower() == "vrfirmware" or bool(hwid_keys)
+        if is_native_vrfirmware:
+            for key in hwid_keys:
+                entry_hwid = int(key, 16)
+                ident = classify_hwid(entry_hwid)
+                if ident.profile is None or ident.profile.board_type != profile.board_type:
+                    continue
+                entry = _resolve_vrfirmware_entry(data, key)
+                if entry is None:
+                    continue
 
-            if is_native_vrfirmware:
-                for key in hwid_keys:
-                    entry_hwid = int(key, 16)
-                    ident = classify_hwid(entry_hwid)
-                    if ident.profile is None or ident.profile.board_type != profile.board_type:
+                entry_name = str(entry.get("Name") or "")
+                is_ev_entry = bool(_EV_NAME_RE.search(entry_name))
+                is_exact = hwid is not None and entry_hwid == hwid
+
+                for bin_key, args_key in (
+                    ("VRCBin", "VRCArgs"),
+                    ("WatchmanBin", "WatchmanArgs"),
+                ):
+                    raw_bin = entry.get(bin_key)
+                    if not isinstance(raw_bin, str) or not raw_bin.strip():
                         continue
-                    entry = _resolve_vrfirmware_entry(data, key)
-                    if entry is None:
+                    if not _args_match_target(entry.get(args_key), "--target=application", raw_bin):
                         continue
-
-                    entry_name = str(entry.get("Name") or "")
-                    is_ev_entry = bool(_EV_NAME_RE.search(entry_name))
-                    is_exact = hwid is not None and entry_hwid == hwid
-
-                    for bin_key, args_key in (
-                        ("VRCBin", "VRCArgs"),
-                        ("WatchmanBin", "WatchmanArgs"),
-                    ):
-                        raw_bin = entry.get(bin_key)
-                        if not isinstance(raw_bin, str) or not raw_bin.strip():
-                            continue
-                        if not _args_match_target(entry.get(args_key), "--target=application", raw_bin):
-                            continue
-                        resolved = _resolve_manifest_fw_path(steamvr_dir, mf, raw_bin)
-                        if resolved is None:
-                            continue
-                        app_paths.add(resolved)
-                        if is_exact:
-                            exact_app_paths.add(resolved)
-                        if is_ev_entry:
-                            ev_candidate_apps.add(resolved)
-                        else:
-                            non_ev_apps.add(resolved)
-
-                    raw_fpga = entry.get("WatchmanFPGABin")
-                    if isinstance(raw_fpga, str) and raw_fpga.strip():
-                        if _args_match_target(entry.get("WatchmanFPGAArgs"), "--target=ice40", raw_fpga):
-                            resolved = _resolve_manifest_fw_path(steamvr_dir, mf, raw_fpga)
-                            if resolved is not None:
-                                ice40_paths.add(resolved)
-                                if is_exact:
-                                    exact_ice40_paths.add(resolved)
-                continue
-
-            # Legacy synthetic manifest fallback (only when file has neither `jsonid: vrfirmware` nor HWID keys)
-            blob = json.dumps(data).lower()
-            if not any(h in blob or h in mf.as_posix().lower() for h in profile.stock_manifest_hints):
-                continue
-            stack: list[object] = [data]
-            while stack:
-                cur = stack.pop()
-                if isinstance(cur, dict):
-                    stack.extend(cur.values())
-                elif isinstance(cur, list):
-                    stack.extend(cur)
-                elif isinstance(cur, str) and cur.lower().endswith(".fw"):
-                    resolved = _resolve_manifest_fw_path(steamvr_dir, mf, cur)
+                    resolved = _resolve_manifest_fw_path(steamvr_dir, mf, raw_bin)
                     if resolved is None:
                         continue
-                    try:
-                        info = inspect_fw_file(resolved)
-                    except OSError:
-                        continue
-                    if info.target == TARGET_APPLICATION:
-                        app_paths.add(resolved)
-                    elif info.target == TARGET_ICE40:
-                        ice40_paths.add(resolved)
+                    app_paths.add(resolved)
+                    if is_exact:
+                        exact_app_paths.add(resolved)
+                    if is_ev_entry:
+                        ev_candidate_apps.add(resolved)
+                    else:
+                        non_ev_apps.add(resolved)
+
+                raw_fpga = entry.get("WatchmanFPGABin")
+                if isinstance(raw_fpga, str) and raw_fpga.strip():
+                    if _args_match_target(entry.get("WatchmanFPGAArgs"), "--target=ice40", raw_fpga):
+                        resolved = _resolve_manifest_fw_path(steamvr_dir, mf, raw_fpga)
+                        if resolved is not None:
+                            ice40_paths.add(resolved)
+                            if is_exact:
+                                exact_ice40_paths.add(resolved)
+            continue
+
+        # Legacy synthetic manifest fallback (only when file has neither `jsonid: vrfirmware` nor HWID keys)
+        blob = json.dumps(data).lower()
+        mf_rel = _relative_match_path(mf, steamvr_dir)
+        if not any(h in blob or h in mf_rel for h in profile.stock_manifest_hints):
+            continue
+        stack: list[object] = [data]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+            elif isinstance(cur, str) and cur.lower().endswith(".fw"):
+                resolved = _resolve_manifest_fw_path(steamvr_dir, mf, cur)
+                if resolved is None:
+                    continue
+                info = _inspect_fw_cached(resolved, fw_cache)
+                if info is None:
+                    continue
+                if info.target == TARGET_APPLICATION:
+                    app_paths.add(resolved)
+                elif info.target == TARGET_ICE40:
+                    ice40_paths.add(resolved)
 
     ev_only_apps = ev_candidate_apps - non_ev_apps
     return ManifestFirmwareHits(
@@ -496,12 +551,16 @@ def _score_stock_candidate(
     info: FirmwareInfo,
     profile: BoardProfile,
     manifest_hits: ManifestFirmwareHits,
+    *,
+    relative_path: str | None = None,
 ) -> int:
     """Fail-closed scoring for stock `.fw` auto-discovery.
 
     Requires BOTH strict structural/architectural validity AND positive board-specific
-    evidence (HWID-matched manifest hit or board-specific filename/path hint).
-    Ambiguous files are rejected (< 0) rather than guessed.
+    evidence (HWID-matched manifest hit or board-specific relative-path/filename hint).
+    Evaluates hints strictly against `relative_path` (under `steamvr_dir` / `extra_dir`)
+    so unrelated ancestor directories like `%LOCALAPPDATA%\\BorealisSwapper\\` or user
+    profile names (`C:\\Users\\Aurora\\...`) NEVER poison discovery.
     """
     if not info.is_valid or info.path is None:
         return -1000
@@ -517,18 +576,22 @@ def _score_stock_candidate(
         resolved = info.path.resolve()
     except OSError:
         resolved = info.path
-    full_lower = info.path.as_posix().lower()
-    hint_matches = sum(1 for hint in profile.stock_manifest_hints if hint in full_lower)
+    match_lower = (
+        relative_path.lower()
+        if relative_path is not None
+        else info.path.name.lower()
+    )
+    hint_matches = sum(1 for hint in profile.stock_manifest_hints if hint in match_lower)
 
     if info.target == TARGET_ICE40:
         if info.ice40_header is None:
             return -1000
         if info.ice40_header.part != profile.expected_fpga_part:
             return -1000
-        if any(w in full_lower for w in ("aurora", "borealis", "hmd", "indexhmd", "dongle", "base_station")):
+        if any(w in match_lower for w in _UNIVERSAL_WRONG_ICE40_HINTS):
             return -1000
         wrong_ice = _WRONG_ICE40_HINTS_BY_BOARD.get(profile.board_type, ())
-        if any(w in full_lower for w in wrong_ice):
+        if any(w in match_lower for w in wrong_ice):
             return -1000
         in_manifest = resolved in manifest_hits.ice40_paths
         in_exact = resolved in manifest_hits.exact_hwid_ice40_paths
@@ -539,10 +602,10 @@ def _score_stock_candidate(
     if info.target == TARGET_APPLICATION:
         if not info.vector_table_valid or info.ice40_header is not None:
             return -1000
-        if any(w in full_lower for w in _UNIVERSAL_WRONG_APP_HINTS):
+        if any(w in match_lower for w in _UNIVERSAL_WRONG_APP_HINTS):
             return -1000
         wrong_app = _WRONG_APP_HINTS_BY_BOARD.get(profile.board_type, ())
-        if any(w in full_lower for w in wrong_app):
+        if any(w in match_lower for w in wrong_app):
             return -1000
         in_manifest = resolved in manifest_hits.app_paths
         in_exact = resolved in manifest_hits.exact_hwid_app_paths
@@ -565,6 +628,8 @@ def _score_stock_candidate(
 def _find_pinned_v226_fallback_ice40(
     extra_dirs: tuple[Path, ...],
     profile: BoardProfile,
+    *,
+    fw_cache: dict[Path, FirmwareInfo | None] | None = None,
 ) -> FirmwareInfo | None:
     """Controlled pinned-SHA256 fallback to unpatched Valve CB132 v2.26 for VIVE Tracker 2.0 only."""
     if profile.board_type != "vive_tracker":
@@ -582,11 +647,13 @@ def _find_pinned_v226_fallback_ice40(
                 continue
             try:
                 rp = cand.resolve()
-                if rp in seen or cand.stat().st_size > 256 * 1024:
-                    continue
-                seen.add(rp)
-                info = inspect_fw_file(cand)
             except OSError:
+                continue
+            if rp in seen:
+                continue
+            seen.add(rp)
+            info = _inspect_fw_cached(cand, fw_cache, max_size=256 * 1024)
+            if info is None:
                 continue
             if (
                 info.is_valid
@@ -610,7 +677,7 @@ def _find_pinned_v226_fallback_ice40(
     return matches[0]
 
 
-def discover_stock_firmware(
+def _discover_stock_firmware_internal(
     board_type: str,
     steamvr_dir: Path | None = None,
     extra_dirs: tuple[Path, ...] = (),
@@ -618,6 +685,8 @@ def discover_stock_firmware(
     override_ice40_fw: str | Path | None = None,
     *,
     hwid: int | None = None,
+    manifests: list[tuple[Path, dict[str, object]]] | None = None,
+    fw_cache: dict[Path, FirmwareInfo | None] | None = None,
 ) -> StockFirmwareSelection:
     """Locate & strictly validate stock `application` and `ice40` `.fw` files for a board."""
     profile = ALL_PROFILES[board_type]
@@ -626,9 +695,10 @@ def discover_stock_firmware(
     ov_app: FirmwareInfo | None = None
     ov_ice: FirmwareInfo | None = None
     if override_app_fw and Path(override_app_fw).is_file():
-        info = inspect_fw_file(Path(override_app_fw))
+        info = _inspect_fw_cached(Path(override_app_fw), fw_cache)
         if (
-            info.is_valid
+            info is not None
+            and info.is_valid
             and len(info.footers) == 1
             and info.target == TARGET_APPLICATION
             and info.vector_table_valid
@@ -636,9 +706,10 @@ def discover_stock_firmware(
         ):
             ov_app = info
     if override_ice40_fw and Path(override_ice40_fw).is_file():
-        info = inspect_fw_file(Path(override_ice40_fw))
+        info = _inspect_fw_cached(Path(override_ice40_fw), fw_cache)
         if (
-            info.is_valid
+            info is not None
+            and info.is_valid
             and len(info.footers) == 1
             and info.target == TARGET_ICE40
             and not info.is_aurora
@@ -658,12 +729,18 @@ def discover_stock_firmware(
         )
 
     # 2) Scan SteamVR manifest-referenced files + firmware directories + extra user cache folders
-    scan_dirs: list[Path] = list(extra_dirs)
+    scan_entries: list[tuple[Path, Path]] = [(d, d) for d in extra_dirs]
     manifest_hits = ManifestFirmwareHits()
-    explicit_files: list[Path] = []
+    explicit_files: list[tuple[Path, Path]] = []
     if steamvr_dir and steamvr_dir.is_dir():
-        manifest_hits = _collect_manifest_firmware_hits(steamvr_dir, profile, hwid=hwid)
-        explicit_files.extend(sorted(manifest_hits.all_paths))
+        manifest_hits = _collect_manifest_firmware_hits(
+            steamvr_dir,
+            profile,
+            hwid=hwid,
+            manifests=manifests,
+            fw_cache=fw_cache,
+        )
+        explicit_files.extend((p, steamvr_dir) for p in sorted(manifest_hits.all_paths))
         for rel in (
             "tools/lighthouse/firmware",
             "drivers/lighthouse/resources/firmware",
@@ -672,13 +749,15 @@ def discover_stock_firmware(
         ):
             d = steamvr_dir / rel
             if d.is_dir():
-                scan_dirs.append(d)
+                # Keep `steamvr_dir` as scan_root so `drivers/indexcontroller/...` & `drivers/indexhmd/...`
+                # remain visible in `relative_path` while excluding ancestor dirs above `SteamVR/`.
+                scan_entries.append((d, steamvr_dir))
 
     scored_app: list[tuple[int, str, FirmwareInfo]] = []
     scored_ice: list[tuple[int, str, FirmwareInfo]] = []
     visited: set[Path] = set()
 
-    def _consider_fw(fw_file: Path) -> None:
+    def _consider_fw(fw_file: Path, scan_root: Path) -> None:
         try:
             rp = fw_file.resolve()
         except OSError:
@@ -686,13 +765,11 @@ def discover_stock_firmware(
         if rp in visited:
             return
         visited.add(rp)
-        try:
-            if fw_file.stat().st_size > 512 * 1024:
-                return
-            info = inspect_fw_file(fw_file)
-        except OSError:
+        info = _inspect_fw_cached(fw_file, fw_cache)
+        if info is None:
             return
-        sc = _score_stock_candidate(info, profile, manifest_hits)
+        rel_path = _relative_match_path(fw_file, scan_root)
+        sc = _score_stock_candidate(info, profile, manifest_hits, relative_path=rel_path)
         if sc <= 0:
             return
         ts = info.primary_footer.timestamp_str if info.primary_footer else ""
@@ -701,14 +778,14 @@ def discover_stock_firmware(
         elif info.target == TARGET_ICE40:
             scored_ice.append((sc, ts, info))
 
-    for mf_file in explicit_files:
-        _consider_fw(mf_file)
+    for mf_file, scan_root in explicit_files:
+        _consider_fw(mf_file, scan_root)
 
-    for root in scan_dirs:
-        if not root.is_dir():
+    for search_dir, scan_root in scan_entries:
+        if not search_dir.is_dir():
             continue
-        for fw_file in root.rglob("*.fw"):
-            _consider_fw(fw_file)
+        for fw_file in search_dir.rglob("*.fw"):
+            _consider_fw(fw_file, scan_root)
 
     scored_app.sort(key=lambda x: (x[0], x[1]), reverse=True)
     scored_ice.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -722,7 +799,7 @@ def discover_stock_firmware(
 
     # Priority 3: Controlled pinned-SHA256 CB132 v2.26 fallback for VIVE Tracker 2.0 when v2.19 is absent
     if chosen_ice is None and board_type == "vive_tracker" and extra_dirs:
-        fb_ice = _find_pinned_v226_fallback_ice40(extra_dirs, profile)
+        fb_ice = _find_pinned_v226_fallback_ice40(extra_dirs, profile, fw_cache=fw_cache)
         if fb_ice is not None:
             chosen_ice = fb_ice
             ice_cands = (fb_ice,)
@@ -768,3 +845,52 @@ def discover_stock_firmware(
         source=source,
         used_fallback_v226_ice40=used_fallback_v226,
     )
+
+
+def discover_stock_firmware(
+    board_type: str,
+    steamvr_dir: Path | None = None,
+    extra_dirs: tuple[Path, ...] = (),
+    override_app_fw: str | Path | None = None,
+    override_ice40_fw: str | Path | None = None,
+    *,
+    hwid: int | None = None,
+) -> StockFirmwareSelection:
+    """Locate & strictly validate stock `application` and `ice40` `.fw` files for a board."""
+    return _discover_stock_firmware_internal(
+        board_type=board_type,
+        steamvr_dir=steamvr_dir,
+        extra_dirs=extra_dirs,
+        override_app_fw=override_app_fw,
+        override_ice40_fw=override_ice40_fw,
+        hwid=hwid,
+    )
+
+
+def discover_all_stock_firmware(
+    board_types: tuple[str, ...],
+    *,
+    steamvr_dir: Path | None = None,
+    extra_dirs_by_board: dict[str, tuple[Path, ...]] | None = None,
+    overrides_by_board: dict[str, tuple[str | Path | None, str | Path | None]] | None = None,
+    hwids_by_board: dict[str, int | None] | None = None,
+) -> dict[str, StockFirmwareSelection]:
+    """Batch stock discovery across multiple boards while parsing manifests and `.fw` files once."""
+    manifests = _load_steamvr_manifests(steamvr_dir) if (steamvr_dir and steamvr_dir.is_dir()) else []
+    fw_cache: dict[Path, FirmwareInfo | None] = {}
+    results: dict[str, StockFirmwareSelection] = {}
+    for bt in board_types:
+        extra = (extra_dirs_by_board or {}).get(bt, ())
+        ov_app, ov_ice = (overrides_by_board or {}).get(bt, (None, None))
+        hwid = (hwids_by_board or {}).get(bt)
+        results[bt] = _discover_stock_firmware_internal(
+            board_type=bt,
+            steamvr_dir=steamvr_dir,
+            extra_dirs=extra,
+            override_app_fw=ov_app,
+            override_ice40_fw=ov_ice,
+            hwid=hwid,
+            manifests=manifests,
+            fw_cache=fw_cache,
+        )
+    return results

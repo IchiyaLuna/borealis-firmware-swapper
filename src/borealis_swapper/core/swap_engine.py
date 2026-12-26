@@ -34,7 +34,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from borealis_swapper.config import VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256, AppPaths
+from borealis_swapper.config import (
+    VIVE_TRACKER_2_SLEEP_FPGA_SHA256,
+    VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256,
+    AppPaths,
+)
 from borealis_swapper.core.device_db import ALL_PROFILES, BoardProfile, format_fpga_version
 from borealis_swapper.core.fw_format import (
     TARGET_APPLICATION,
@@ -69,7 +73,11 @@ ClientFactory = Callable[[str, str], WatchmanClient]
 BOOTLOADER_REBOOT_PROBE_S = 2.5
 BOOTLOADER_REBOOT_POLL_S = 0.25
 BOOTLOADER_PNP_SETTLE_S = 1.0
+BOOTLOADER_BOUNCE_CONFIRM_S = 5.0
+BOOTLOADER_BOUNCE_MIN_POLLS = 14
 LWU_TIMEOUT_S = 90.0
+
+_HMD_FORBIDDEN_ICE40_TOKENS: tuple[str, ...] = ("corelv", "indexhmd")
 
 _LWU_PERCENT_RE = re.compile(r"(\d{1,3})(?:\.\d+)?\s*%")
 
@@ -213,21 +221,38 @@ def _default_lwu_runner(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
     return _default_lwu_runner_streaming(cmd, env, cwd=cwd)
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.05)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
     if tmp.read_bytes() != data:
         tmp.unlink(missing_ok=True)
         raise OSError(f"백업 파일 쓰기 검증 실패: {path.name}")
-    tmp.replace(path)
+    _replace_with_retry(tmp, path)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
     # Verify backup JSON is genuinely readable on disk before replacing
     json.loads(tmp.read_text(encoding="utf-8"))
-    tmp.replace(path)
+    _replace_with_retry(tmp, path)
 
 
 class SwapEngine:
@@ -593,14 +618,21 @@ class SwapEngine:
         expect_app_only: bool,
         timeout_s: float,
         label: str,
+        bootloader_confirm_s: float = BOOTLOADER_BOUNCE_CONFIRM_S,
+        bootloader_min_polls: int = BOOTLOADER_BOUNCE_MIN_POLLS,
     ) -> tuple[str, InterlockReport, UsbSteamVrDevice]:
-        """Wait for the exact target device to reboot into 28DE:2300 (or detect 2301 bounce).
+        """Wait for the exact target device to reboot into 28DE:2300 (or detect sustained 2301 bounce).
 
         Invariant 5: Never mistakes a coexisting non-target 28DE:2300 for the freshly rebooted target.
+        Debounces lingering `28DE:2301` immediately after `lwu` exits so normal PnP teardown never
+        causes a false BOARD_ACCEPTS abort or mid-reboot Stage B collision.
         """
         deadline = self.clock_fn() + timeout_s
         last_detail = "대상 기기 재연결 대기 중"
         use_unique_serial = is_unique_serial(baseline.target_serial)
+        bl_first_seen_at: float | None = None
+        bl_consecutive_polls = 0
+        saw_bl_absent = False
 
         while self.clock_fn() <= deadline:
             rep = self.interlock_fn()
@@ -642,6 +674,11 @@ class SwapEngine:
                     matched_app = new_apps[0]
 
             if matched_app is not None:
+                if len(rep.bootloader_devices) > 0:
+                    # Wait for Windows PnP to finish tearing down previous 28DE:2301 ghost handle
+                    last_detail = "이전 Bootloader(28DE:2301) 핸들 정리 대기 중"
+                    self.sleep_fn(0.35)
+                    continue
                 if not matched_app.has_control_interface:
                     # Wait for Windows composite HID mi_00 control interface to bind
                     last_detail = "Windows HID 제어 인터페이스(mi_00) 바인딩 대기 중"
@@ -652,9 +689,29 @@ class SwapEngine:
             if not expect_app_only and len(rep.bootloader_devices) == 1:
                 ok_bl, bl, bl_reason = self._check_bootloader_topology(rep, baseline, label)
                 if ok_bl and bl is not None:
-                    return "ready_bootloader", rep, bl
-                if bl_reason:
+                    now = self.clock_fn()
+                    if bl_first_seen_at is None:
+                        bl_first_seen_at = now
+                    bl_consecutive_polls += 1
+                    # Confirm bootloader bounce only after 2301 disappears & reappears (genuine reboot
+                    # bounce) OR stays continuously present across the grace window/poll threshold.
+                    reappeared = saw_bl_absent and bl_consecutive_polls >= 2
+                    sustained = (
+                        (now - bl_first_seen_at) >= bootloader_confirm_s
+                        or bl_consecutive_polls >= bootloader_min_polls
+                    )
+                    if reappeared or sustained:
+                        return "ready_bootloader", rep, bl
+                    last_detail = "Bootloader(28DE:2301) 재부팅 전환 완료 여부 확인 중"
+                elif bl_reason:
+                    bl_first_seen_at = None
+                    bl_consecutive_polls = 0
                     last_detail = bl_reason
+            else:
+                if bl_consecutive_polls > 0 or len(rep.bootloader_devices) == 0:
+                    saw_bl_absent = True
+                bl_first_seen_at = None
+                bl_consecutive_polls = 0
 
             self.sleep_fn(0.35)
         raise SwapError(f"{label} 대기 시간 초과 ({timeout_s:.0f}s): {last_detail}")
@@ -665,7 +722,7 @@ class SwapEngine:
             raise SwapError(f"알 수 없는 보드 타겟: {plan.board_type}")
         profile = ALL_PROFILES[plan.board_type]
         if not profile.poc_supported:
-            raise SwapError(f"현재 PoC에서는 {profile.display_name}를 지원하지 않습니다.")
+            raise SwapError(f"현재 버전에서는 {profile.display_name}를 지원하지 않습니다.")
         if plan.target_mode not in ("borealis", "stock"):
             raise SwapError(f"잘못된 스왑 모드: {plan.target_mode}")
         if self.steamvr.lwu_exe is None or not self.steamvr.lwu_exe.is_file():
@@ -709,6 +766,13 @@ class SwapEngine:
                 "Application 파일이 유효한 ATSAMG55 Watchman v3 ARM Cortex-M4 펌웨어가 아닙니다."
             )
 
+        ice_name_lower = plan.ice40_fw_path.name.lower()
+        if any(tok in ice_name_lower for tok in _HMD_FORBIDDEN_ICE40_TOKENS):
+            raise SwapError(
+                f"안전 차단: 선택된 FPGA 파일({plan.ice40_fw_path.name})은 유선 HMD 전용(corelv/indexhmd) "
+                "비트스트림으로 보입니다. 핀맵 불일치 방지를 위해 플래싱을 차단합니다."
+            )
+
         if plan.target_mode == "borealis":
             if not app_info.is_borealis_app:
                 raise SwapError(
@@ -730,6 +794,16 @@ class SwapEngine:
                     raise SwapError(
                         f"선택된 FPGA({plan.ice40_fw_path.name})는 구버전 v2.19(0x0213)로 TS4231 절전을 지원하지 않습니다. "
                         "Borealis 절전 적용에는 Valve CB132 v2.26(aurora-vive2.fw)이 필요합니다."
+                    )
+                if (
+                    profile.board_type == "vive_tracker"
+                    and ice_info.file_sha256.lower() != VIVE_TRACKER_2_SLEEP_FPGA_SHA256
+                ):
+                    raise SwapError(
+                        f"선택된 FPGA({plan.ice40_fw_path.name}, SHA256={ice_info.file_sha256[:12]}...)가 "
+                        f"{profile.display_name}용으로 검증된 Valve CB132 v2.26 화이트리스트"
+                        f"({VIVE_TRACKER_2_SLEEP_FPGA_SHA256[:12]}...)와 일치하지 않습니다. "
+                        "HMD용(corelv) 또는 미검증 FPGA 오플래싱 방지를 위해 차단했습니다."
                     )
         else:
             if app_info.is_borealis_app:
@@ -916,7 +990,12 @@ class SwapEngine:
     ) -> tuple[Path, str]:
         """Atomically back up `stored_conf` before flashing. Fails CLOSED if no backup is available."""
         try:
-            comp, text = cli.read_stored_config()
+            consume_cached = getattr(cli, "consume_cached_stored_config", None)
+            cached_pair = consume_cached() if callable(consume_cached) else None
+            if cached_pair is not None:
+                comp, text = cached_pair
+            else:
+                comp, text = cli.read_stored_config()
             meta = parse_stored_config_metadata(text)
             if (meta.device_class or "").strip().lower() == "hmd":
                 raise SwapError(
@@ -978,6 +1057,7 @@ class SwapEngine:
         retry_delay_s: float = 0.75,
         also_read_conf: bool = False,
         abort_on_bootloader: bool = False,
+        require_console_response: bool = False,
     ) -> tuple[InterlockReport, UsbSteamVrDevice, DeviceSnapshot, str, tuple[bytes, str] | None, str | None]:
         """Inspect a freshly rebooted Watchman v3 device with handle-reopen & USB re-enumeration."""
         if settle_before_s > 0:
@@ -986,6 +1066,10 @@ class SwapEngine:
         rep = initial_rep
         dev = initial_dev
         last_err: Exception | None = None
+        last_unresponsive_result: (
+            tuple[InterlockReport, UsbSteamVrDevice, DeviceSnapshot, str, tuple[bytes, str] | None, str | None]
+            | None
+        ) = None
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 mode, rep, dev = self._wait_for_target_after_flash(
@@ -1008,9 +1092,20 @@ class SwapEngine:
                         conf_err: str | None = None
                         if also_read_conf:
                             try:
-                                conf_pair = cli.read_stored_config()
+                                consume_cached = getattr(cli, "consume_cached_stored_config", None)
+                                cached_pair = consume_cached() if callable(consume_cached) else None
+                                conf_pair = cached_pair if cached_pair is not None else cli.read_stored_config()
                             except WatchmanHidError as exc:
                                 conf_err = str(exc)
+                    if (
+                        require_console_response
+                        and (not snap.console_skipped)
+                        and snap.console_info.git_tag is None
+                        and snap.app_region is None
+                    ):
+                        last_unresponsive_result = (rep, dev, snap, cand_path, conf_pair, conf_err)
+                        last_err = WatchmanHidError("콘솔 info/flash_info 응답 없음")
+                        continue
                     return rep, dev, snap, cand_path, conf_pair, conf_err
                 except (WatchmanHidError, OSError) as exc:
                     last_err = exc
@@ -1023,6 +1118,8 @@ class SwapEngine:
                 )
                 self.sleep_fn(retry_delay_s)
 
+        if last_unresponsive_result is not None:
+            return last_unresponsive_result
         raise SwapError(
             f"[{stage_label}] 장치 부팅 후 HID 응답(0x05)을 받지 못했습니다 ({max_attempts}회 재시도): {last_err}"
         )
@@ -1089,7 +1186,15 @@ class SwapEngine:
         backup_path: Path | None = None
         backup_sha256: str = ""
         pre_radio: RadioFirmwareStatus | None = None
-        initial_preferred_path = plan.target_hid_path or target_dev.primary_path
+        # Only honor `plan.target_hid_path` if it still belongs to the freshly enumerated target!
+        fresh_iface_paths = {p for _, p in target_dev.interface_paths}
+        if target_dev.primary_path:
+            fresh_iface_paths.add(target_dev.primary_path)
+        initial_preferred_path = (
+            plan.target_hid_path
+            if (plan.target_hid_path and plan.target_hid_path in fresh_iface_paths)
+            else target_dev.primary_path
+        )
 
         if target_dev.kind == "watchman_v3_bootloader":
             if not plan.allow_bootloader_entry:
@@ -1118,30 +1223,54 @@ class SwapEngine:
                 if backup_path:
                     log(f"기존 캘리브레이션 백업 확인됨: {backup_path.name}")
         else:
-            with self.client_factory(initial_preferred_path, serial) as cli:
-                pre_snap = cli.inspect_device()
-                serial = pre_snap.serial
-                if pre_snap.is_hmd:
-                    raise SwapError(
-                        f"안전 차단: 선택한 기기('{pre_snap.friendly_name}')는 유선 VR 헤드셋(HMD)으로 "
-                        "보호 잠금 대상입니다. HMD에는 펌웨어 스왑을 실행할 수 없습니다."
-                    )
-                if pre_snap.identity.profile is None or pre_snap.identity.profile.board_type != profile.board_type:
-                    raise SwapError(
-                        f"보드 불일치! 연결된 기기는 '{pre_snap.identity.label}' 이지만 "
-                        f"선택된 타겟은 '{profile.display_name}' 입니다."
-                    )
-                if is_unique_serial(serial):
-                    self.store.record_device_identity(serial, profile.board_type, pre_snap.identity.hwid)
-                pre_radio = pre_snap.radio_status
-                log(
-                    f"대상 기기 확인: {pre_snap.identity.label} (S/N {serial}, "
-                    f"HWID 0x{pre_snap.identity.hwid:08X}, Radio: {pre_radio.label})"
-                )
+            pre_candidates = self._control_hid_paths(target_dev, preferred_path=initial_preferred_path)
+            pre_snap: DeviceSnapshot | None = None
+            pre_last_err: Exception | None = None
+            working_pre_path = initial_preferred_path
+            for cand_path in pre_candidates:
+                try:
+                    with self.client_factory(cand_path, serial) as cli:
+                        pre_snap = cli.inspect_device()
+                        working_pre_path = cand_path
+                        serial = pre_snap.serial
+                        if pre_snap.is_hmd:
+                            raise SwapError(
+                                f"안전 차단: 선택한 기기('{pre_snap.friendly_name}')는 유선 VR 헤드셋(HMD)으로 "
+                                "보호 잠금 대상입니다. HMD에는 펌웨어 스왑을 실행할 수 없습니다."
+                            )
+                        if (
+                            pre_snap.identity.profile is None
+                            or pre_snap.identity.profile.board_type != profile.board_type
+                        ):
+                            raise SwapError(
+                                f"보드 불일치! 연결된 기기는 '{pre_snap.identity.label}' 이지만 "
+                                f"선택된 타겟은 '{profile.display_name}' 입니다."
+                            )
+                        if is_unique_serial(serial):
+                            self.store.record_device_identity(
+                                serial, profile.board_type, pre_snap.identity.hwid
+                            )
+                        pre_radio = pre_snap.radio_status
+                        log(
+                            f"대상 기기 확인: {pre_snap.identity.label} (S/N {serial}, "
+                            f"HWID 0x{pre_snap.identity.hwid:08X}, Radio: {pre_radio.label})"
+                        )
 
-                # 2) Mandatory atomic calibration backup before any flash write (FAIL-CLOSED)
-                emit(2, "트래커 고유 캘리브레이션(stored_conf) 필수 원자적 백업")
-                backup_path, backup_sha256 = self._backup_calibration_fail_closed(cli, serial, log)
+                        # 2) Mandatory atomic calibration backup before any flash write (FAIL-CLOSED)
+                        emit(2, "트래커 고유 캘리브레이션(stored_conf) 필수 원자적 백업")
+                        backup_path, backup_sha256 = self._backup_calibration_fail_closed(
+                            cli, serial, log
+                        )
+                    break
+                except SwapError:
+                    raise
+                except (WatchmanHidError, OSError) as exc:
+                    pre_last_err = exc
+            if pre_snap is None:
+                raise SwapError(
+                    f"사전 기기 조회(HID)에 실패했습니다: {pre_last_err or '사용 가능한 제어 HID 경로 없음'}"
+                )
+            initial_preferred_path = working_pre_path
 
         # 3 & 4) Direction-optimal two-stage flashing
         final_baseline: RebootTopologyBaseline
@@ -1334,6 +1463,7 @@ class SwapEngine:
             max_attempts=10,
             retry_delay_s=0.75,
             also_read_conf=True,
+            require_console_response=True,
         )
         serial = post_snap.serial
 
@@ -1358,15 +1488,22 @@ class SwapEngine:
                 f"사후 검증 실패: 보드 HWID 불일치 ({post_snap.identity.label} != {profile.display_name})"
             )
 
+        app_crc = post_snap.app_region.crc32 if post_snap.app_region else None
+        ice_crc = post_snap.ice40_region.crc32 if post_snap.ice40_region else None
+
+        # Fail-Closed: Never claim Stock (or Borealis) swap succeeded if BOTH `info` and `flash_info` failed!
+        if post_snap.console_info.git_tag is None and app_crc is None:
+            raise SwapError(
+                "사후 검증 실패 (Fail-Closed): 플래싱 후 장치 콘솔(info / flash_info) 응답을 받지 못해 "
+                "실제 적용된 펌웨어 모드와 CRC-32를 확인할 수 없습니다. 홈 화면에서 새로고침 후 상태를 확인해 주세요."
+            )
+
         want_borealis = plan.target_mode == "borealis"
         if post_snap.is_borealis != want_borealis:
             raise SwapError(
                 f"사후 검증 실패: 목표 모드({plan.target_mode})와 실제 부팅된 펌웨어"
                 f"({'borealis' if post_snap.is_borealis else 'stock'})가 일치하지 않습니다!"
             )
-
-        app_crc = post_snap.app_region.crc32 if post_snap.app_region else None
-        ice_crc = post_snap.ice40_region.crc32 if post_snap.ice40_region else None
 
         if app_crc is not None and app_info.raw_crc32 is not None:
             if app_crc != app_info.raw_crc32:

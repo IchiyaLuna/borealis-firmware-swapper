@@ -39,6 +39,22 @@ DOORMAN_RADIO_PREFIX_NEO = 0x0A
 # Stock Valve/HTC Watchman radio versions are Unix build timestamps (2014-01-01 .. 2035-01-01)
 _STOCK_RADIO_TS_MIN = 1388534400
 _STOCK_RADIO_TS_MAX = 2051222400
+_MAX_STORED_CONF_DECOMPRESSED_BYTES = 256 * 1024
+
+
+def _decompress_stored_conf(compressed: bytes) -> str:
+    dobj = zlib.decompressobj()
+    raw = dobj.decompress(compressed, _MAX_STORED_CONF_DECOMPRESSED_BYTES + 1)
+    if len(raw) > _MAX_STORED_CONF_DECOMPRESSED_BYTES or dobj.unconsumed_tail:
+        raise zlib.error(
+            f"Decompressed stored_conf exceeds safety limit ({_MAX_STORED_CONF_DECOMPRESSED_BYTES} bytes)"
+        )
+    tail = dobj.flush()
+    if len(raw) + len(tail) > _MAX_STORED_CONF_DECOMPRESSED_BYTES:
+        raise zlib.error(
+            f"Decompressed stored_conf exceeds safety limit ({_MAX_STORED_CONF_DECOMPRESSED_BYTES} bytes)"
+        )
+    return (raw + tail).decode("utf-8")
 
 
 class WatchmanHidError(RuntimeError):
@@ -578,6 +594,13 @@ class WatchmanClient:
         self._owns_io_lock = _owns_io_lock
         self._cancel_event = cancel_event
         self._closed = False
+        self._cached_stored_conf: tuple[bytes, str] | None = None
+
+    def consume_cached_stored_config(self) -> tuple[bytes, str] | None:
+        """Return and clear the stored_conf blob captured during `inspect_device()` on this handle."""
+        pair = self._cached_stored_conf
+        self._cached_stored_conf = None
+        return pair
 
     def _check_cancelled(self) -> None:
         if self._cancel_event is not None and self._cancel_event.is_set():
@@ -789,7 +812,7 @@ class WatchmanClient:
                     )
                 compressed = bytes(raw[:length])
                 try:
-                    text = zlib.decompress(compressed).decode("utf-8")
+                    text = _decompress_stored_conf(compressed)
                     json.loads(text)
                 except (zlib.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise WatchmanHidError(
@@ -821,7 +844,7 @@ class WatchmanClient:
                 f"캘리브레이션 복구 데이터 크기가 올바르지 않습니다 ({len(compressed)}B, 최대 {max_conf_bytes}B)."
             )
         try:
-            text = zlib.decompress(compressed).decode("utf-8")
+            text = _decompress_stored_conf(compressed)
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 raise ValueError("JSON root must be an object")
@@ -852,9 +875,11 @@ class WatchmanClient:
         identity = classify_hwid(ver.hwid)
 
         meta = StoredConfigMetadata()
+        self._cached_stored_conf = None
         if read_stored_conf_meta:
             try:
-                _comp, conf_text = self.read_stored_config(max_attempts=2, retry_delay_s=0.03)
+                comp, conf_text = self.read_stored_config(max_attempts=2, retry_delay_s=0.03)
+                self._cached_stored_conf = (comp, conf_text)
                 meta = parse_stored_config_metadata(conf_text)
             except WatchmanCancelledError:
                 raise

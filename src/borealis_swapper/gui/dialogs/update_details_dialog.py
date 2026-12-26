@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-from typing import Callable
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
@@ -200,12 +199,10 @@ class UpdateDetailsDialog(QDialog):
         local_aurora: dict,
         app_status: AppUpdateStatus | None,
         initial_tab: int = 0,
-        on_install_app: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.install_requested = False
         self.btn_install: QPushButton | None = None
-        self._on_install_app = on_install_app
         self.setWindowTitle("업데이트 상세 및 변경 내역")
         self.resize(700, 520)
 

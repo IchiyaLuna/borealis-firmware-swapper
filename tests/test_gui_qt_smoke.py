@@ -259,6 +259,80 @@ class TestGuiQtSmoke(unittest.TestCase):
             finally:
                 adv.close()
 
+    def test_gui_regressions_none_verdict_grid_stretch_and_dialog_html_escape(self) -> None:
+        import struct
+        from borealis_swapper.core.device_db import classify_hwid
+        from borealis_swapper.core.state_store import StateStore
+        from borealis_swapper.core.usb_scanner import VALVE_VID, WATCHMAN_V3_APP_PID, UsbSteamVrDevice
+        from borealis_swapper.core.watchman_hid import ConsoleInfoStatus, DeviceSnapshot, parse_version_report
+        from borealis_swapper.gui.dialogs.confirm_swap_dialog import ConfirmSwapDialog
+        from borealis_swapper.gui.viewmodels import BadgeSpec, DeviceCardModel, ScannedDeviceEntry
+        from borealis_swapper.gui.views.advanced_view import AdvancedView
+        from borealis_swapper.gui.views.home_view import HomeView
+
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td) / "state.json")
+            # P1-1 regression: AdvancedView MUST NOT raise AssertionError when verdict is None!
+            adv = AdvancedView()
+            try:
+                buf = bytearray(64)
+                buf[0] = 0x05
+                struct.pack_into("<I", buf, 1, 1700000000)
+                struct.pack_into("<I", buf, 41, 0x84020109)
+                vr = parse_version_report(bytes(buf))
+                snap = DeviceSnapshot(
+                    "LHR-NOV01", "mock://nov", vr, classify_hwid(0x84020109),
+                    ConsoleInfoStatus("LHR-NOV01", 0x84020109, 1700000000, "stock", None, 538),
+                    {}, None, None, None,
+                )
+                usb = UsbSteamVrDevice(
+                    "28de:2300:LHR-NOV01", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-NOV01",
+                    "Watchman", "Valve", "mock://nov", ((0, "mock://nov"),), "watchman_v3_app",
+                )
+                entry = ScannedDeviceEntry(usb, snap, None, None, False, False, True, "", snap.friendly_name)
+                adv.update_device_diagnostics(entry, store=store, upstream=None, can_manual_backup=True)
+                self.assertIn("순정", adv.lbl_verdict.text())
+            finally:
+                adv.close()
+
+        # P2-1 regression: 2-column -> 1-column transition resets columnStretch(1) to 0!
+        home = HomeView()
+        try:
+            home.resize(1040, 720)
+            c1 = DeviceCardModel(
+                "k1", "LHR-1", "Tracker 1", "S/N LHR-1", "🎯",
+                BadgeSpec("순정", "muted"), None, None, "", True, True, False, "", "", False, "vive_tracker_ver3", None,
+            )
+            c2 = DeviceCardModel(
+                "k2", "LHR-2", "Tracker 2", "S/N LHR-2", "🎯",
+                BadgeSpec("순정", "muted"), None, None, "", True, False, False, "", "", False, "vive_tracker_ver3", None,
+            )
+            home.set_devices((c1, c2), ())
+            self.assertEqual(home.cards_grid.columnStretch(1), 1)
+            home.set_devices((c1,), ())
+            self.assertEqual(home.cards_grid.columnStretch(0), 1)
+            self.assertEqual(home.cards_grid.columnStretch(1), 0)
+
+            # P2-4 regression: ConfirmSwapDialog escapes HTML special characters
+            dlg = ConfirmSwapDialog(
+                home,
+                device_title="Tracker <Test> & Co",
+                serial="LHR-<1>",
+                target_mode="borealis",
+                firmware_summary="fw_<a&b>.fw",
+                radio_label=None,
+                is_bootloader=False,
+                will_auto_prepare=False,
+            )
+            try:
+                labels = [lbl.text() for lbl in dlg.findChildren(type(home.lbl_dock_target))]
+                self.assertTrue(any("&lt;Test&gt; &amp; Co" in t for t in labels))
+                self.assertTrue(any("fw_&lt;a&amp;b&gt;.fw" in t for t in labels))
+            finally:
+                dlg.close()
+        finally:
+            home.close()
+
 
 if __name__ == "__main__":
     unittest.main()

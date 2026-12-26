@@ -252,19 +252,32 @@ class StateStore:
         ice40_fw_sha256: str,
     ) -> None:
         with self._lock:
-            self.data.setdefault("stock_hashes", {})[board_type] = {
+            entry = {
                 "app_raw_crc32": f"0x{app_raw_crc32:08X}" if app_raw_crc32 is not None else "",
                 "app_fw_sha256": app_fw_sha256,
                 "ice40_fw_sha256": ice40_fw_sha256,
             }
+            stock_hashes = self.data.setdefault("stock_hashes", {})
+            if stock_hashes.get(board_type) == entry:
+                return
+            stock_hashes[board_type] = entry
             self.save()
 
     def record_device_identity(self, serial: str, board_type: str, hwid: int) -> None:
         with self._lock:
             dev = self.data.setdefault("devices", {}).setdefault(serial, {})
+            hwid_hex = f"0x{hwid:08X}"
+            now = int(time.time())
+            prev_seen = int(dev.get("last_seen_at") or 0)
+            if (
+                dev.get("board_type") == board_type
+                and dev.get("hwid") == hwid_hex
+                and (now - prev_seen) < 300
+            ):
+                return
             dev["board_type"] = board_type
-            dev["hwid"] = f"0x{hwid:08X}"
-            dev["last_seen_at"] = int(time.time())
+            dev["hwid"] = hwid_hex
+            dev["last_seen_at"] = now
             self.save()
 
     def get_known_device_board(self, serial: str) -> str | None:
@@ -298,7 +311,13 @@ class StateStore:
             if not raw_p:
                 return None, ""
             p = Path(raw_p)
-            if not p.is_file() or p.stat().st_size == 0:
+            try:
+                if not p.is_file() or p.stat().st_size == 0:
+                    return None, ""
+                parsed = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(parsed, dict):
+                    return None, ""
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 return None, ""
             return p, str(dev.get("calibration_backup_sha256") or "")
 
@@ -369,6 +388,12 @@ class StateStore:
 
             # 1) Application verdict via `info` + exact on-flash CRC-32 match
         app_crc_hex = f"0x{app_reg.crc32:08X}" if app_reg else "미확인"
+        console_unresponsive = (
+            (not snapshot.console_skipped)
+            and snapshot.console_info.git_tag is None
+            and snapshot.console_info.app_version is None
+            and app_reg is None
+        )
 
         if snapshot.is_borealis:
             if matched_build:
@@ -381,6 +406,11 @@ class StateStore:
                 app_hash_match = f"온플래시 CRC-32: {app_crc_hex} (로컬 빌드 DB에 없음)"
                 installed_commit_sha = None
                 installed_short_sha = None
+        elif console_unresponsive:
+            installed_commit_sha = None
+            installed_short_sha = None
+            app_label = "펌웨어 콘솔 응답 없음 (재스캔 필요)"
+            app_hash_match = "온플래시 CRC-32: 미확인 (콘솔 미응답)"
         else:
             installed_commit_sha = None
             installed_short_sha = None
@@ -442,6 +472,14 @@ class StateStore:
                     mode = "mixed_or_unknown"
                     ice40_label = f"Aurora 패치 FPGA (design v{snapshot.aurora_design_log})"
                     summary = f"혼합 상태: {app_label} + {ice40_label}"
+                elif console_unresponsive:
+                    mode = "mixed_or_unknown"
+                    ice40_label = (
+                        f"순정 Valve iCE40 FPGA ({ver_str})"
+                        if live_fpga_ver
+                        else "iCE40 FPGA 미확인"
+                    )
+                    summary = "상태 미확인 (콘솔 응답 없음 — 재스캔 필요)"
                 else:
                     mode = "stock"
                     ice40_label = (
@@ -485,6 +523,9 @@ class StateStore:
             elif snapshot.is_borealis and not aurora_detected:
                 mode = "borealis_no_aurora"
                 summary = f"{app_label} (주의: Aurora FPGA 미적용 — 절전 꺼짐)"
+            elif console_unresponsive:
+                mode = "mixed_or_unknown"
+                summary = "상태 미확인 (콘솔 응답 없음 — 재스캔 필요)"
             elif not snapshot.is_borealis and not aurora_detected:
                 mode = "stock"
                 summary = "순정 SteamVR 펌웨어 (Stock App + Stock FPGA)"

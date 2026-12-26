@@ -157,7 +157,7 @@ class DeviceScanWorker(QThread):
                 is_unsupported = not cached.identity.is_poc_supported
                 verdict = (
                     self.store.resolve_installed_status(cached)
-                    if (not is_hmd and not is_unsupported and not has_bootloader_coexisting)
+                    if (not is_hmd and not is_unsupported)
                     else None
                 )
                 lock_reason = (
@@ -364,8 +364,6 @@ class DeviceScanWorker(QThread):
                 lock_reason = "유선 VR 헤드셋(HMD)은 오플래싱 방지를 위해 보호 잠금되어 있습니다. 연결을 유지해도 안전합니다."
             elif is_unsupported:
                 lock_reason = "현재 버전은 VIVE Tracker 3.0 · 2.0(2018) 및 Valve Index Controller만 스왑을 지원합니다."
-            elif has_bootloader_coexisting:
-                lock_reason = "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 해당 기기를 복구하거나 분리해야 합니다."
             else:
                 if snap.identity.profile is not None and is_unique_serial(snap.serial):
                     self.store.record_device_identity(
@@ -374,6 +372,8 @@ class DeviceScanWorker(QThread):
                         snap.identity.hwid,
                     )
                 verdict = self.store.resolve_installed_status(snap)
+                if has_bootloader_coexisting:
+                    lock_reason = "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 해당 기기를 복구하거나 분리해야 합니다."
 
             entries.append(
                 ScannedDeviceEntry(

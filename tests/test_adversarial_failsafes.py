@@ -966,6 +966,22 @@ class TestAdversarialFailsafes(unittest.TestCase):
                         SwapPlan("borealis", "vive_tracker", unpatched_v226, borealis_v2)
                     )
 
+            # Attack 9C-2 (P1-3): Unwhitelisted CB132 / Index HMD `corelv` bitstream MUST be blocked!
+            hmd_corelv = root / "ice40cm_corelv_20181219v2_26.fw"
+            hmd_corelv.write_bytes(unpatched_v226_bytes)
+            with self.assertRaisesRegex(SwapError, "HMD 전용"):
+                engine.validate_plan_files(
+                    SwapPlan("borealis", "vive_tracker", hmd_corelv, borealis_v2)
+                )
+            with self.assertRaisesRegex(SwapError, "HMD 전용"):
+                engine.validate_plan_files(
+                    SwapPlan("stock", "vive_tracker", hmd_corelv, stock_v2_app)
+                )
+            with self.assertRaisesRegex(SwapError, "화이트리스트"):
+                engine.validate_plan_files(
+                    SwapPlan("borealis", "vive_tracker", unpatched_v226, borealis_v2)
+                )
+
             # Attack 9D: Blind 2.0 Stock rollback from unknown Bootloader MUST be blocked before ANY flash!
             with self.assertRaisesRegex(SwapError, "미확인 기기의 순정 롤백을 차단"):
                 engine.execute_swap(
@@ -981,18 +997,106 @@ class TestAdversarialFailsafes(unittest.TestCase):
             self.assertEqual(state.flashed_targets, [])
 
             # Attack 9E: User picks 2.0 Borealis for a 3.0 in Bootloader -> BOARD_ACCEPTS() bounces before iCE40!
-            with self.assertRaisesRegex(SwapError, "Bootloader\\(28DE:2301\\)로 복귀"):
+            with patch(
+                "borealis_swapper.core.swap_engine.VIVE_TRACKER_2_SLEEP_FPGA_SHA256",
+                hashlib.sha256(unpatched_v226_bytes).hexdigest(),
+            ):
+                with self.assertRaisesRegex(SwapError, "Bootloader\\(28DE:2301\\)로 복귀"):
+                    engine.execute_swap(
+                        SwapPlan(
+                            "borealis",
+                            "vive_tracker",
+                            unpatched_v226,
+                            borealis_v2,
+                            allow_bootloader_entry=True,
+                        ),
+                        log=lambda _m: None,
+                    )
+            self.assertEqual([t[0] for t in state.flashed_targets], ["application"])
+
+    def test_stock_rollback_post_verify_fails_closed_when_console_unresponsive_and_zero_brls_rejected(
+        self,
+    ) -> None:
+        """P0-3 & P2-8 regression: unresponsive console fails CLOSED; zero-design BRLS & zip-bomb blocked."""
+        from borealis_swapper.core.fw_format import BRLS_TAG, TARGET_ICE40
+        from borealis_swapper.core.watchman_hid import ConsoleInfoStatus
+
+        # 1) Zero-design BRLS tag (`BRLS\x00\x00\x00\x00`) must fail validation
+        raw_ice = (
+            b"\xff\x00Lattice\x00iCEcube2\x00Part: iCE40HX8K-CB132\x00\x7e\xaa\x99\x7e" + b"\x00" * 512
+        )
+        pl = zlib.compress(raw_ice, 9) + BRLS_TAG + struct.pack("<HH", 0, 0)
+        f0 = FOOTER_STRUCT.pack(
+            FW_MAGIC, TARGET_ICE40, len(pl), crc32_u32(pl), 1, b"2026-12-25 00:00:00", b"spoof", 0
+        )
+        zero_brls = pl + f0[:52] + struct.pack("<I", crc32_u32(f0))
+        info_zb = inspect_fw_bytes(zero_brls)
+        self.assertFalse(info_zb.is_valid)
+        self.assertTrue(any("zero-version BRLS" in e for e in info_zb.validation_errors))
+
+        # 2) Zip-bomb stored_conf (>256 KB decompressed) must be rejected cleanly
+        bomb_comp = zlib.compress(b"{" + b" " * (300 * 1024) + b"}", 9)
+        cli_bomb = WatchmanClient(_FakeStoredConfTransport(bomb_comp), serial="LHR-BOMB")
+        with self.assertRaisesRegex(WatchmanHidError, "safety limit"):
+            cli_bomb.read_stored_config(max_attempts=1, retry_delay_s=0.0)
+
+        # 3) Stock rollback with unresponsive post-flash console MUST FAIL CLOSED!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = AppPaths(root=root / "data")
+            paths.ensure_dirs()
+            store = StateStore(paths.state_db_path)
+            lwu = root / "lighthouse_watchman_update.exe"
+            lwu.write_text("fake", encoding="utf-8")
+            steamvr = SteamVrInstallation(root, lwu, None)
+
+            stock_fw = root / "stock_v3.fw"
+            stock_fw.write_bytes(
+                pack_application_fw(make_fake_samg55_app_bin(b"Valve stock", size=4096), timestamp_epoch=1610000000)
+            )
+            stock_ice = root / "stock_ice.fw"
+            stock_ice.write_bytes(make_fake_ice40_fw("iCE40HX8K-CB132", 0))
+
+            state = _MockDeviceState(0x84020109, 0x99999999, True, 2)
+            stage_b_done = {"v": False}
+
+            class _UnresponsivePostConsoleClient(_MockWatchmanClient):
+                def inspect_device(self) -> DeviceSnapshot:
+                    snap = super().inspect_device()
+                    if stage_b_done["v"]:
+                        return DeviceSnapshot(
+                            serial=snap.serial,
+                            usb_path=snap.usb_path,
+                            version_report=snap.version_report,
+                            identity=snap.identity,
+                            console_info=ConsoleInfoStatus(None, None, None, None, None, None),
+                            flash_regions={},
+                            aurora_design_log=None,
+                            beam_status=None,
+                            battery=None,
+                        )
+                    return snap
+
+            def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+                if "--target=application" in cmd:
+                    stage_b_done["v"] = True
+                state.mode = "ready_app"
+                return 0, "OK"
+
+            engine = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=state.interlock,
+                client_factory=lambda _p, _s: _UnresponsivePostConsoleClient(state),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_runner,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaisesRegex(SwapError, "Fail-Closed"):
                 engine.execute_swap(
-                    SwapPlan(
-                        "borealis",
-                        "vive_tracker",
-                        unpatched_v226,
-                        borealis_v2,
-                        allow_bootloader_entry=True,
-                    ),
+                    SwapPlan("stock", "vive_tracker_ver3", stock_ice, stock_fw),
                     log=lambda _m: None,
                 )
-            self.assertEqual([t[0] for t in state.flashed_targets], ["application"])
 
 
 if __name__ == "__main__":

@@ -146,6 +146,46 @@ class TestAppUpdater(unittest.TestCase):
             assert st_pre.latest_release is not None
             self.assertEqual(st_pre.latest_release.tag_name, "v1.3.0-rc.1")
 
+            # P1-6 regression: default channel isolates prereleases to prerelease builds only!
+            st_stable_default = check_app_update(current_version="1.2.0")
+            self.assertFalse(st_stable_default.update_available)
+            assert st_stable_default.latest_release is not None
+            self.assertEqual(st_stable_default.latest_release.tag_name, "v1.2.0")
+
+            st_beta_default = check_app_update(current_version="1.3.0-beta.1")
+            self.assertTrue(st_beta_default.update_available)
+            assert st_beta_default.latest_release is not None
+            self.assertEqual(st_beta_default.latest_release.tag_name, "v1.3.0-rc.1")
+
+        # P2-8 regression: exact `BorealisSwapper.exe` MUST NOT be overwritten by a later helper EXE
+        multi_exe_payload = [
+            {
+                "tag_name": "v2.2.0",
+                "draft": False,
+                "prerelease": False,
+                "name": "v2.2.0",
+                "assets": [
+                    {
+                        "name": "BorealisSwapper.exe",
+                        "size": 25000000,
+                        "browser_download_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v2.2.0/BorealisSwapper.exe",
+                        "digest": "sha256:" + ("e" * 64),
+                    },
+                    {
+                        "name": "BorealisSwapper-debug.exe",
+                        "size": 30000000,
+                        "browser_download_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v2.2.0/BorealisSwapper-debug.exe",
+                        "digest": "sha256:" + ("f" * 64),
+                    },
+                ],
+            }
+        ]
+        with patch("borealis_swapper.core.app_updater._http_json", return_value=multi_exe_payload):
+            st_multi = check_app_update(current_version="2.1.0")
+            assert st_multi.latest_release is not None
+            self.assertEqual(st_multi.latest_release.exe_asset_name, "BorealisSwapper.exe")
+            self.assertEqual(st_multi.latest_release.exe_api_sha256, "e" * 64)
+
     def test_v1_1_0_to_v2_0_0_upgrade_compatible_with_release_tag_title_format(self) -> None:
         v2_release = [
             {

@@ -92,6 +92,15 @@ class TestNativeBuilderMakefileParser(unittest.TestCase):
             self.assertEqual(plan.rtos_srcs, ("tasks.c", "queue.c"))
             self.assertEqual(plan.uzlib_srcs, ("tinflate.c",))
 
+            # P2-8 regression: `+=` accumulation and tab-preceded inline comments are supported
+            from borealis_swapper.core.native_builder import _parse_makefile_vars
+
+            parsed_plus = _parse_makefile_vars(
+                "ASF_SRCS := a.c\t# first\nASF_SRCS += b.c c.c # more\nFOO ?= default\nFOO ?= ignored\n"
+            )
+            self.assertEqual(parsed_plus["ASF_SRCS"], "a.c b.c c.c")
+            self.assertEqual(parsed_plus["FOO"], "default")
+
             cmsis_out = Path(td) / "patched_cmsis"
             _prepare_patched_cmsis(repo, plan, cmsis_out)
             patched = (cmsis_out / "core_cmFunc.h").read_text(encoding="utf-8")

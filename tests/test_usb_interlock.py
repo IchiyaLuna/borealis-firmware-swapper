@@ -14,6 +14,7 @@ from borealis_swapper.core.usb_scanner import (
     WATCHMAN_V3_APP_PID,
     WATCHMAN_V3_BOOTLOADER_PID,
     RawHidEntry,
+    _parse_linux_ps_comm_args,
     classify_other_vr_role,
     evaluate_interlock,
 )
@@ -336,6 +337,55 @@ class TestUsbInterlock(unittest.TestCase):
             self.assertFalse(rep.safe_for_flash)
             self.assertTrue(rep.steamvr_running)
             self.assertTrue(any(blocked_proc in r for r in rep.block_reasons))
+
+    def test_linux_ps_comm_args_matches_long_process_names_and_hidraw_physical_id_dedups_bootloader(
+        self,
+    ) -> None:
+        # P2-5 regression: Linux `comm` truncates at 15 chars, but argv[0] basename matches full names!
+        fake_ps = "\n".join(
+            [
+                "lighthouse_watc /opt/SteamVR/tools/lighthouse/bin/linux64/lighthouse_watchman_update -mw3",
+                "openhouse-insta /usr/bin/openhouse-installer --gui",
+                "doorman-dongle- /usr/local/bin/doorman-dongle-manager",
+                "vrmonitor       /home/user/.steam/steam/steamapps/common/SteamVR/bin/linux64/vrmonitor",
+            ]
+        )
+        running = _parse_linux_ps_comm_args(fake_ps)
+        for expected in (
+            "lighthouse_watchman_update",
+            "openhouse-installer",
+            "doorman-dongle-manager",
+            "vrmonitor",
+        ):
+            self.assertIn(expected, running)
+
+        # Linux hidraw multi-node bootloader sharing same USB `physical_id` deduplicates to 1 device!
+        hidraw_bl = [
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=WATCHMAN_V3_BOOTLOADER_PID,
+                serial="LHR BL",
+                product_string="Watchman Bootloader",
+                manufacturer_string="",
+                interface_number=0,
+                path="/dev/hidraw0",
+                physical_id="/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2",
+            ),
+            RawHidEntry(
+                vid=VALVE_VID,
+                pid=WATCHMAN_V3_BOOTLOADER_PID,
+                serial="LHR BL",
+                product_string="Watchman Bootloader",
+                manufacturer_string="",
+                interface_number=1,
+                path="/dev/hidraw1",
+                physical_id="/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2",
+            ),
+        ]
+        rep = evaluate_interlock(hidraw_bl, process_detector=lambda: ())
+        self.assertTrue(rep.safe_for_flash)
+        self.assertEqual(rep.safe_mode, "ready_bootloader")
+        self.assertEqual(len(rep.bootloader_devices), 1)
 
 
 if __name__ == "__main__":
