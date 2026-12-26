@@ -86,13 +86,13 @@ function Write-UpdateLog([string]$Message) {
     if (-not $LogFile) { return }
     try {
         $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
-        Add-Content -LiteralPath $LogFile -Value "[$ts] $Message" -Encoding UTF8 -ErrorAction SilentlyContinue
+        [System.IO.File]::AppendAllText($LogFile, "[$ts] $Message`r`n", (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
 }
 
 if ($LogFile) {
     try {
-        Set-Content -LiteralPath $LogFile -Value "" -Encoding UTF8 -ErrorAction SilentlyContinue
+        [System.IO.File]::WriteAllText($LogFile, "", (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
 }
 
@@ -135,7 +135,7 @@ try {
     Start-Sleep -Milliseconds 450
 
     # 2) Re-verify SHA-256 of staged EXE before touching TargetExe
-    if (-not (Test-Path -LiteralPath $StagedExe)) {
+    if (-not [System.IO.File]::Exists($StagedExe)) {
         Write-UpdateLog "ERROR exit=10: StagedExe missing: $StagedExe"
         exit 10
     }
@@ -145,15 +145,16 @@ try {
         exit 11
     }
 
-    $targetDir = Split-Path -LiteralPath $TargetExe -Parent
+    $targetDir = [System.IO.Path]::GetDirectoryName($TargetExe)
     $newTmp = "$TargetExe.new"
     $oldBak = "$TargetExe.old"
 
     # 3) Copy staged EXE into target directory (same volume for atomic rename)
-    Copy-Item -LiteralPath $StagedExe -Destination $newTmp -Force
+    #    Use .NET [System.IO.File] to avoid PS 5.1 wildcard/parameter-set quirks on [] paths.
+    [System.IO.File]::Copy($StagedExe, $newTmp, $true)
     $copied = (Get-FileHash -LiteralPath $newTmp -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($copied -ne $ExpectedSha256.ToLowerInvariant()) {
-        Remove-Item -LiteralPath $newTmp -Force -ErrorAction SilentlyContinue
+        try { [System.IO.File]::Delete($newTmp) } catch {}
         Write-UpdateLog "ERROR exit=12: Copied EXE SHA-256 mismatch (copied=$copied)"
         exit 12
     }
@@ -163,19 +164,19 @@ try {
     $lastSwapErr = ""
     for ($i = 0; $i -lt 40; $i++) {
         try {
-            if (Test-Path -LiteralPath $oldBak) {
-                Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+            if ([System.IO.File]::Exists($oldBak)) {
+                [System.IO.File]::Delete($oldBak)
             }
-            if (Test-Path -LiteralPath $TargetExe) {
-                Move-Item -LiteralPath $TargetExe -Destination $oldBak -Force
+            if ([System.IO.File]::Exists($TargetExe)) {
+                [System.IO.File]::Move($TargetExe, $oldBak)
             }
             try {
-                Move-Item -LiteralPath $newTmp -Destination $TargetExe -Force
+                [System.IO.File]::Move($newTmp, $TargetExe)
                 $swapped = $true
                 break
             } catch {
-                if ((Test-Path -LiteralPath $oldBak) -and -not (Test-Path -LiteralPath $TargetExe)) {
-                    Move-Item -LiteralPath $oldBak -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+                if ([System.IO.File]::Exists($oldBak) -and -not [System.IO.File]::Exists($TargetExe)) {
+                    try { [System.IO.File]::Move($oldBak, $TargetExe) } catch {}
                 }
                 throw
             }
@@ -186,7 +187,7 @@ try {
     }
 
     if (-not $swapped) {
-        Remove-Item -LiteralPath $newTmp -Force -ErrorAction SilentlyContinue
+        try { [System.IO.File]::Delete($newTmp) } catch {}
         Write-UpdateLog "ERROR exit=13: Atomic EXE swap failed after retries: $lastSwapErr"
         exit 13
     }
@@ -206,9 +207,9 @@ try {
 
     # 6) Best-effort cleanup of backup, staged EXE, and this script (retain recent apply_update.log)
     Start-Sleep -Milliseconds 1500
-    Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    try { if ([System.IO.File]::Exists($oldBak)) { [System.IO.File]::Delete($oldBak) } } catch {}
+    try { if ([System.IO.File]::Exists($StagedExe)) { [System.IO.File]::Delete($StagedExe) } } catch {}
+    try { if ([System.IO.File]::Exists($PSCommandPath)) { [System.IO.File]::Delete($PSCommandPath) } } catch {}
     Write-UpdateLog "Updater finished cleanly (exit=0)."
 } catch {
     Write-UpdateLog ("FATAL exit=99: " + $_.Exception.Message + " | " + $_.ScriptStackTrace)

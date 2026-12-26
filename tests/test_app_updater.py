@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -348,7 +351,10 @@ class TestAppUpdater(unittest.TestCase):
             self.assertIn("[string]$LogFile", text)
             self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", text)
             self.assertIn("Get-FileHash", text)
-            self.assertIn("Move-Item", text)
+            self.assertIn("[System.IO.File]::Move", text)
+            # PowerShell 5.1 rejects `Split-Path -LiteralPath ... -Parent` with ParameterBindingException!
+            self.assertNotIn("Split-Path -LiteralPath", text)
+            self.assertIn("[System.IO.Path]::GetDirectoryName($TargetExe)", text)
 
             old_bak = Path(f"{fake_target}.old")
             new_tmp = Path(f"{fake_target}.new")
@@ -475,6 +481,92 @@ class TestAppUpdater(unittest.TestCase):
         self.assertNotIn("_PYI_PARENT_PROCESS_LEVEL", env)
         self.assertNotIn("_MEIPASS2", env)
         self.assertNotIn(old_mei, env["PATH"])
+
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows PowerShell 5.1 end-to-end test")
+    def test_windows_powershell_updater_script_executes_end_to_end(self) -> None:
+        """Run the actual generated `apply_update.ps1` under Windows PowerShell 5.1 end-to-end."""
+        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        ps_exe = sys32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        self.assertTrue(ps_exe.is_file(), f"Missing Windows PowerShell 5.1 at {ps_exe}")
+
+        # Pick a tiny real Windows console EXE that exits 0 immediately without UI dialogs
+        sample_exe: Path | None = None
+        for cand in ("hostname.exe", "whoami.exe", "where.exe"):
+            p = sys32 / cand
+            if p.is_file():
+                sample_exe = p
+                break
+        self.assertIsNotNone(sample_exe, "Could not find a harmless System32 EXE for E2E launch test")
+        assert sample_exe is not None
+        new_exe_bytes = sample_exe.read_bytes()
+        new_sha = _sha256(new_exe_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Include spaces, square brackets, and Korean characters to stress literal path handling
+            work_dir = Path(td) / "target [v2] 한글 폴더"
+            upd_dir = Path(td) / "updates [v2] 한글"
+            work_dir.mkdir(parents=True)
+            upd_dir.mkdir(parents=True)
+
+            target_exe = work_dir / "BorealisSwapper.exe"
+            staged_exe = upd_dir / "BorealisSwapper-v2.0.3.exe"
+            log_file = upd_dir / "apply_update.log"
+            target_exe.write_bytes(b"MZ_OLD_PLACEHOLDER_BINARY")
+            staged_exe.write_bytes(new_exe_bytes)
+
+            script_path = write_windows_updater_script(upd_dir)
+
+            # Spawn a short-lived dummy process so the script exercises PID exit waiting
+            dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+            try:
+                cmd = [
+                    str(ps_exe),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(script_path),
+                    "-OldPid",
+                    str(dummy.pid),
+                    "-StagedExe",
+                    str(staged_exe),
+                    "-TargetExe",
+                    str(target_exe),
+                    "-ExpectedSha256",
+                    new_sha,
+                    "-ParentPid",
+                    "0",
+                    "-LogFile",
+                    str(log_file),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(upd_dir),
+                    env=build_clean_updater_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                dummy.wait(timeout=5)
+
+            log_text = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"apply_update.ps1 failed (rc={proc.returncode})\n"
+                f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}\nLOG:\n{log_text}",
+            )
+            self.assertEqual(target_exe.read_bytes(), new_exe_bytes)
+            self.assertFalse(staged_exe.exists(), "Staged EXE should be cleaned up after swap")
+            self.assertFalse(script_path.exists(), "Updater script should self-clean after swap")
+            self.assertIn("Atomic EXE swap succeeded.", log_text)
+            self.assertIn("Updater finished cleanly (exit=0).", log_text)
+            self.assertNotIn("FATAL", log_text)
+            self.assertNotIn("ERROR", log_text)
 
 
 if __name__ == "__main__":
