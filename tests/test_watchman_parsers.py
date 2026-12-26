@@ -199,7 +199,7 @@ class TestWatchmanParsersAndVerdict(unittest.TestCase):
         ci_dec = parse_console_info("Radio ver: 1562882729\n")
         self.assertEqual(ci_dec.radio_version, 1562882729)
 
-        # Boot log fallback parser
+        # Boot log fallback parser (legacy `[radio] version:` and PR #13 `RF: 0x...`)
         self.assertEqual(
             parse_radio_version_from_log("[radio] version: 0\n[radio] version: 1778384959\n"),
             0x6A00003F,
@@ -209,6 +209,25 @@ class TestWatchmanParsersAndVerdict(unittest.TestCase):
             0x6A000012,
         )
         self.assertIsNone(parse_radio_version_from_log("[radio] version: 0\n"))
+        # PR #13 (`67dddca`) Index/HTC format: `RF: 0x%x`
+        self.assertEqual(
+            parse_radio_version_from_log("RF: 0x6a00003f\nRF: pair\nRF: timeout\n"),
+            0x6A00003F,
+        )
+        self.assertEqual(
+            parse_radio_version_from_log("[12:34] RF: 0x5d27b2a9\n"),
+            0x5D27B2A9,
+        )
+        self.assertIsNone(
+            parse_radio_version_from_log(
+                "RF: 0x0\nRF: Enter DTM failed: 0x12\nRF: bad ID 0x1 2 3\nBARF: 0x1234\nRF: 0x6a00003fextra\n"
+            )
+        )
+        # Mixed persistent ring buffer across upgrade picks the latest non-zero entry
+        self.assertEqual(
+            parse_radio_version_from_log("[radio] version: 1562882729\nRF: 0x6a00003f\n"),
+            0x6A00003F,
+        )
 
         # Snapshot falls back to boot log when console Radio ver is 0/missing, and verdict reflects Doorman
         buf = bytearray(64)

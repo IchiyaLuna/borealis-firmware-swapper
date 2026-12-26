@@ -374,6 +374,63 @@ class TestStockDumpSync(unittest.TestCase):
                 with self.assertRaisesRegex(SyncError, "v2.19"):
                     sync_aurora_fpga(Path(td) / "aurora")
 
+    def test_sync_aurora_fpga_isolates_per_board_validation_failures_and_cleans_bad_files(self) -> None:
+        buf = io.BytesIO()
+        good_v3 = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=2)
+        good_idx = make_fake_ice40_fw("iCE40HX8K-BG121", aurora_design=2)
+        unwhitelisted_v2 = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("aurora-vive3.fw", good_v3)
+            zf.writestr("aurora-index.fw", good_idx)
+            zf.writestr("aurora-vive2", unwhitelisted_v2)
+        zip_bytes = buf.getvalue()
+        rel = AuroraReleaseInfo(
+            tag_name="v0.0.2-fpga",
+            asset_name="Aurora-FPGA-firmware.zip",
+            download_url="https://github.com/Nyabsi/Borealis/releases/download/v0.0.2-fpga/Aurora-FPGA-firmware.zip",
+            expected_sha256=_sha256(zip_bytes),
+            published_at="2026-12-27T00:00:00Z",
+            html_url="https://github.com/Nyabsi/Borealis/releases/tag/v0.0.2-fpga",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            aurora_root = Path(td) / "aurora"
+            stale_dir = aurora_root / "v0.0.2-fpga"
+            stale_dir.mkdir(parents=True)
+            stale_norm = stale_dir / "aurora-vive2.fw"
+            stale_norm.write_bytes(b"stale file")
+
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_bytes),
+                ),
+            ):
+                # 1) Single-board sync for unaffected `vive_tracker_ver3` succeeds & isolates `vive_tracker`!
+                res_v3 = sync_aurora_fpga(aurora_root, required_boards=("vive_tracker_ver3",))
+                self.assertIn("vive_tracker_ver3", res_v3.fpga_files)
+                self.assertIn("index_controller", res_v3.fpga_files)
+                self.assertNotIn("vive_tracker", res_v3.fpga_files)
+                self.assertIn("vive_tracker", res_v3.board_errors)
+                self.assertIn("화이트리스트", res_v3.board_errors["vive_tracker"])
+                # Rejected & stale normalized files for `vive_tracker` MUST be deleted from disk!
+                self.assertFalse(stale_norm.exists())
+                self.assertFalse((stale_dir / "aurora-vive2").exists())
+
+                # 2) Requiring the failing board (`vive_tracker`) still fails CLOSED!
+                with self.assertRaisesRegex(SyncError, "화이트리스트"):
+                    sync_aurora_fpga(aurora_root, required_boards=("vive_tracker",))
+
+                # 3) Multi-board partial sync succeeds for valid boards while recording board_errors
+                res_partial = sync_aurora_fpga(aurora_root, allow_partial=True)
+                self.assertEqual(set(res_partial.fpga_files.keys()), {"vive_tracker_ver3", "index_controller"})
+                self.assertIn("vive_tracker", res_partial.board_errors)
+
+                # 4) Even with allow_partial=True, if ALL requested boards fail -> fails CLOSED!
+                with self.assertRaisesRegex(SyncError, "화이트리스트"):
+                    sync_aurora_fpga(aurora_root, required_boards=("vive_tracker",), allow_partial=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -522,10 +522,22 @@ def parse_aurora_design_from_log(text: str) -> int | None:
     return None
 
 
+_RADIO_VER_LOG_RE = re.compile(
+    r"(?:\[radio\]\s*version:\s*(0x[0-9a-fA-F]+|-?\d+)"
+    r"|(?<![A-Za-z0-9_])RF:\s*(0x[0-9a-fA-F]+)(?=\s|$))"
+)
+
+
 def parse_radio_version_from_log(text: str) -> int | None:
-    """Parse `[radio] version: <num>` from the retained ring-buffer boot log."""
-    matches = re.findall(r"\[radio\]\s*version:\s*(0x[0-9a-fA-F]+|-?\d+)", text)
+    """Parse radio version from the retained ring-buffer boot log.
+
+    Supports both legacy/Tundra `[radio] version: <num>` and Index/HTC PR #13
+    (`67dddca`) `RF: 0x<hex>` formats while ignoring non-version `RF:` log lines.
+    """
+    matches = [m.group(1) or m.group(2) for m in _RADIO_VER_LOG_RE.finditer(text)]
     for raw in reversed(matches):
+        if not raw:
+            continue
         try:
             val = int(raw, 0) & 0xFFFFFFFF
         except ValueError:

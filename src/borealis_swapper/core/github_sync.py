@@ -6,6 +6,7 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -15,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -28,11 +29,13 @@ from borealis_swapper.config import (
     BOREALIS_REPO,
     BOREALIS_REPO_URL,
     STOCK_DUMP_SPECS,
+    VERIFIED_BOREALIS_COMMIT,
+    VERIFIED_BOREALIS_COMMIT_DATE,
     VIVE_TRACKER_2_SLEEP_FPGA_SHA256,
     VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256,
     StockDumpFileSpec,
 )
-from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
+from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES, BoardProfile
 from borealis_swapper.core.fw_format import (
     TARGET_APPLICATION,
     TARGET_ICE40,
@@ -47,6 +50,7 @@ COMMIT_META_FILE = ".borealis_commit.json"
 _MAX_ZIPBALL_EXTRACTED_BYTES = 256 * 1024 * 1024
 _MAX_AURORA_MEMBER_BYTES = 4 * 1024 * 1024
 _GIT_SUBPROCESS_TIMEOUT_S = 120
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def sha256_file(path: Path, chunk_size: int = 256 * 1024) -> str:
@@ -164,6 +168,7 @@ class AuroraSyncResult:
     asset_sha256: str
     extracted_dir: Path
     fpga_files: dict[str, FirmwareInfo]  # keyed by board_type ("vive_tracker_ver3", "vive_tracker", "index_controller")
+    board_errors: dict[str, str] = field(default_factory=dict)  # isolated per-board validation failures
 
 
 @dataclass(frozen=True)
@@ -319,8 +324,10 @@ def _parse_commit_item(item: dict) -> CommitSummary:
     )
 
 
-def fetch_latest_borealis_commit() -> RemoteCommitInfo:
-    data = _http_json(f"{BOREALIS_API_BASE}/commits/{BOREALIS_BRANCH}")
+def fetch_borealis_commit(ref: str = BOREALIS_BRANCH) -> RemoteCommitInfo:
+    """Fetch metadata for a specific `Nyabsi/Borealis` branch or 40-char commit SHA."""
+    encoded_ref = urllib.parse.quote(ref.strip(), safe="")
+    data = _http_json(f"{BOREALIS_API_BASE}/commits/{encoded_ref}")
     if not isinstance(data, dict) or "sha" not in data:
         raise SyncError("GitHub 커밋 응답 형식이 올바르지 않습니다.")
     summary = _parse_commit_item(data)
@@ -331,6 +338,10 @@ def fetch_latest_borealis_commit() -> RemoteCommitInfo:
         date_iso=summary.date_iso,
         message=summary.message,
     )
+
+
+def fetch_latest_borealis_commit() -> RemoteCommitInfo:
+    return fetch_borealis_commit(BOREALIS_BRANCH)
 
 
 def fetch_latest_aurora_release() -> AuroraReleaseInfo:
@@ -588,24 +599,60 @@ def _write_local_commit_meta(repo_dir: Path, commit: RemoteCommitInfo) -> None:
 def sync_borealis_source(
     repo_dir: Path,
     progress: ProgressCallback | None = None,
+    *,
+    commit_sha: str | None = None,
 ) -> SourceSyncResult:
-    """Sync `Nyabsi/Borealis` latest master commit.
+    """Sync `Nyabsi/Borealis` latest master commit or an exact pinned 40-hex commit SHA.
 
     Uses `git` when installed, or falls back transparently to GitHub's zipball archive
     so regular Windows users never need to install Git.
     """
-    if progress:
-        progress("GitHub에서 Borealis 최신 커밋 조회 중...", 0, 0)
-    remote = fetch_latest_borealis_commit()
-    local = read_local_commit_meta(repo_dir)
+    pinned_sha: str | None = None
+    if commit_sha is not None:
+        pinned_sha = commit_sha.strip().lower()
+        if not _HEX40_RE.match(pinned_sha):
+            raise SyncError(f"유효하지 않은 Borealis 커밋 SHA 형식입니다: {commit_sha}")
 
-    if local and local.sha == remote.sha and (repo_dir / "Makefile").is_file():
+    local = read_local_commit_meta(repo_dir)
+    if pinned_sha is not None:
+        if local and local.sha.lower() == pinned_sha and (repo_dir / "Makefile").is_file():
+            return SourceSyncResult(repo_dir=repo_dir, commit=local, method="cached", updated=False)
+        if progress:
+            progress(f"GitHub에서 Borealis 검증 커밋({pinned_sha[:7]}) 조회 중...", 0, 0)
+        try:
+            remote = fetch_borealis_commit(pinned_sha)
+        except SyncError:
+            # Allow deterministic zipball fallback for the built-in verified commit even under API rate limit.
+            if pinned_sha == VERIFIED_BOREALIS_COMMIT.lower():
+                remote = RemoteCommitInfo(
+                    sha=pinned_sha,
+                    short_sha=pinned_sha[:7],
+                    timestamp_epoch=_parse_iso_epoch(VERIFIED_BOREALIS_COMMIT_DATE),
+                    date_iso=VERIFIED_BOREALIS_COMMIT_DATE,
+                    message="verified baseline commit",
+                )
+            else:
+                raise
+    else:
+        if progress:
+            progress("GitHub에서 Borealis 최신 커밋 조회 중...", 0, 0)
+        remote = fetch_latest_borealis_commit()
+
+    if local and local.sha.lower() == remote.sha.lower() and (repo_dir / "Makefile").is_file():
         return SourceSyncResult(repo_dir=repo_dir, commit=remote, method="cached", updated=False)
 
     git_exe = shutil.which("git")
     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    can_use_git = bool(
+        git_exe
+        and (
+            (pinned_sha is None and (not repo_dir.exists() or (repo_dir / ".git").exists()))
+            or (pinned_sha is not None and (repo_dir / ".git").exists())
+        )
+    )
 
-    if git_exe and (not repo_dir.exists() or (repo_dir / ".git").exists()):
+    if can_use_git:
+        assert git_exe is not None
         try:
             git_env = _git_env()
             if not (repo_dir / ".git").exists():
@@ -625,10 +672,11 @@ def sync_borealis_source(
                 if cp.returncode != 0:
                     raise SyncError(cp.stderr.strip() or "git clone 실패")
             else:
+                fetch_ref = pinned_sha if pinned_sha is not None else BOREALIS_BRANCH
                 if progress:
                     progress(f"git pull ({remote.short_sha}) 진행 중...", 0, 0)
                 cp1 = subprocess.run(
-                    [git_exe, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", BOREALIS_BRANCH],
+                    [git_exe, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", fetch_ref],
                     capture_output=True,
                     text=True,
                     errors="replace",
@@ -672,6 +720,10 @@ def sync_borealis_source(
                         date_iso=head_lines[2].strip(),
                         message=head_lines[3].strip(),
                     )
+            if pinned_sha is not None and actual_commit.sha.lower() != pinned_sha:
+                raise SyncError(
+                    f"git 체크아웃 커밋 불일치 (expected={pinned_sha[:7]}, actual={actual_commit.short_sha})"
+                )
             _write_local_commit_meta(repo_dir, actual_commit)
             return SourceSyncResult(repo_dir=repo_dir, commit=actual_commit, method="git", updated=True)
         except (SyncError, OSError, subprocess.SubprocessError, ValueError):
@@ -725,13 +777,114 @@ def sync_borealis_source(
     return SourceSyncResult(repo_dir=repo_dir, commit=remote, method="zipball", updated=True)
 
 
+def _validate_aurora_board_file(
+    profile: BoardProfile,
+    extracted_files: dict[str, Path],
+    target_dir: Path,
+) -> FirmwareInfo:
+    """Strictly validate a single board's Aurora/CB132 bitstream and clean up on rejection."""
+    raw_path: Path | None = None
+    for cand_name in profile.aurora_archive_candidates:
+        if cand_name in extracted_files and extracted_files[cand_name].is_file():
+            raw_path = extracted_files[cand_name]
+            break
+    norm_name = profile.aurora_cache_filename
+    norm_path = (target_dir / norm_name) if norm_name else None
+
+    def _cleanup_rejected() -> None:
+        if raw_path is not None:
+            raw_path.unlink(missing_ok=True)
+        if norm_path is not None:
+            norm_path.unlink(missing_ok=True)
+
+    if raw_path is None:
+        if norm_path is not None:
+            norm_path.unlink(missing_ok=True)
+        raise SyncError(f"Aurora 아카이브에 필수 파일 누락: {profile.aurora_filename}")
+
+    display_name = norm_name or raw_path.name
+    info = inspect_fw_file(raw_path)
+    if not info.is_valid or len(info.footers) != 1:
+        _cleanup_rejected()
+        raise SyncError(
+            f"{display_name} 무결성 검사 실패: {', '.join(info.validation_errors) or '비정상 푸터 구조'}"
+        )
+    if info.target != TARGET_ICE40:
+        _cleanup_rejected()
+        raise SyncError(f"{display_name}은 iCE40 타겟이 아닙니다 ({info.target_name}).")
+    if info.ice40_header is None or info.ice40_header.part != profile.expected_fpga_part:
+        got = info.ice40_header.part if info.ice40_header else "unknown"
+        _cleanup_rejected()
+        raise SyncError(
+            f"{display_name} FPGA 패키지 불일치: "
+            f"expected {profile.expected_fpga_part}, got {got}"
+        )
+    if profile.required_sleep_design > 0:
+        if info.aurora_design < profile.required_sleep_design:
+            _cleanup_rejected()
+            raise SyncError(
+                f"{display_name} design 버전({info.aurora_design})이 "
+                f"필요 버전({profile.required_sleep_design})보다 낮습니다."
+            )
+    else:
+        if info.aurora_design != 0 or info.is_aurora:
+            _cleanup_rejected()
+            raise SyncError(
+                f"{display_name}은 BRLS 패치 FPGA(design v{info.aurora_design})입니다. "
+                f"{profile.display_name}(TS4231)에는 미패치 순정 Valve CB132 v2.26 FPGA가 필요합니다."
+            )
+        if info.file_sha256.lower() == VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256:
+            _cleanup_rejected()
+            raise SyncError(
+                f"{display_name}은 TS4231 절전을 지원하지 않는 구버전 FPGA(v2.19)입니다."
+            )
+        if (
+            profile.board_type == "vive_tracker"
+            and info.file_sha256.lower() != VIVE_TRACKER_2_SLEEP_FPGA_SHA256
+        ):
+            _cleanup_rejected()
+            raise SyncError(
+                f"{display_name} SHA-256({info.file_sha256[:12]}...)이 검증된 "
+                f"Valve CB132 v2.26 화이트리스트({VIVE_TRACKER_2_SLEEP_FPGA_SHA256[:12]}...)와 일치하지 않습니다."
+            )
+
+    # Normalize extensionless members (e.g. `aurora-vive2` -> `aurora-vive2.fw`) ONLY after validation passes.
+    if norm_path is not None and raw_path.name != norm_path.name:
+        tmp_norm = norm_path.with_suffix(norm_path.suffix + ".tmp")
+        tmp_norm.write_bytes(raw_path.read_bytes())
+        _replace_with_retry(tmp_norm, norm_path)
+        return replace(info, path=norm_path)
+    return info
+
+
 def sync_aurora_fpga(
     aurora_root: Path,
     progress: ProgressCallback | None = None,
+    *,
+    required_boards: tuple[str, ...] | list[str] | None = None,
+    allow_partial: bool = False,
 ) -> AuroraSyncResult:
-    """Fetch and verify the latest Aurora FPGA release archive from GitHub."""
+    """Fetch and verify the latest Aurora FPGA release archive from GitHub.
+
+    Each supported board is validated independently (Fail-Closed per board, removing
+    any rejected/stale files from disk). By default (`required_boards=None`,
+    `allow_partial=False`) all supported boards must pass; callers preparing a single
+    board or multi-board batch can pass `required_boards` / `allow_partial=True` so a
+    validation change for one board never blocks unaffected boards.
+    """
     if progress:
         progress("GitHub에서 Aurora FPGA 릴리스 확인 중...", 0, 0)
+    supported_types = tuple(p.board_type for p in POC_PROFILES)
+    if required_boards is None:
+        req_boards = supported_types
+    else:
+        req_boards = tuple(dict.fromkeys(required_boards))
+        unknown = [bt for bt in req_boards if bt not in supported_types]
+        if unknown:
+            raise SyncError(f"지원되지 않는 Aurora 보드 타겟입니다: {', '.join(unknown)}")
+        if not req_boards:
+            req_boards = supported_types
+
     rel_info = fetch_latest_aurora_release()
     tag_name = rel_info.tag_name
     safe_tag = "".join(c if c.isalnum() or c in "._-" else "_" for c in tag_name).strip(".")
@@ -798,62 +951,22 @@ def sync_aurora_fpga(
             _replace_with_retry(tmp_out, out_path)
             extracted_files[leaf] = out_path
 
-    # Validate supported board FPGA bitstreams strictly
+    # Validate each supported board independently so one board's validation failure
+    # never poisons or blocks unrelated boards (Fail-Closed per board).
     fpga_files: dict[str, FirmwareInfo] = {}
+    board_errors: dict[str, str] = {}
     for profile in POC_PROFILES:
-        fw_path: Path | None = None
-        for cand_name in profile.aurora_archive_candidates:
-            if cand_name in extracted_files and extracted_files[cand_name].is_file():
-                fw_path = extracted_files[cand_name]
-                break
-        if fw_path is None:
-            raise SyncError(f"Aurora 아카이브에 필수 파일 누락: {profile.aurora_filename}")
-        # Normalize extensionless members (e.g. `aurora-vive2` -> `aurora-vive2.fw`) cleanly on every sync
-        norm_name = profile.aurora_cache_filename
-        if norm_name and fw_path.name != norm_name:
-            norm_path = target_dir / norm_name
-            tmp_norm = norm_path.with_suffix(norm_path.suffix + ".tmp")
-            tmp_norm.write_bytes(fw_path.read_bytes())
-            _replace_with_retry(tmp_norm, norm_path)
-            fw_path = norm_path
-        info = inspect_fw_file(fw_path)
-        if not info.is_valid or len(info.footers) != 1:
-            raise SyncError(
-                f"{fw_path.name} 무결성 검사 실패: {', '.join(info.validation_errors) or '비정상 푸터 구조'}"
+        try:
+            fpga_files[profile.board_type] = _validate_aurora_board_file(
+                profile, extracted_files, target_dir
             )
-        if info.target != TARGET_ICE40:
-            raise SyncError(f"{fw_path.name}은 iCE40 타겟이 아닙니다 ({info.target_name}).")
-        if info.ice40_header is None or info.ice40_header.part != profile.expected_fpga_part:
-            got = info.ice40_header.part if info.ice40_header else "unknown"
-            raise SyncError(
-                f"{fw_path.name} FPGA 패키지 불일치: "
-                f"expected {profile.expected_fpga_part}, got {got}"
-            )
-        if profile.required_sleep_design > 0:
-            if info.aurora_design < profile.required_sleep_design:
-                raise SyncError(
-                    f"{fw_path.name} design 버전({info.aurora_design})이 "
-                    f"필요 버전({profile.required_sleep_design})보다 낮습니다."
-                )
-        else:
-            if info.aurora_design != 0 or info.is_aurora:
-                raise SyncError(
-                    f"{fw_path.name}은 BRLS 패치 FPGA(design v{info.aurora_design})입니다. "
-                    f"{profile.display_name}(TS4231)에는 미패치 순정 Valve CB132 v2.26 FPGA가 필요합니다."
-                )
-            if info.file_sha256.lower() == VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256:
-                raise SyncError(
-                    f"{fw_path.name}은 TS4231 절전을 지원하지 않는 구버전 FPGA(v2.19)입니다."
-                )
-            if (
-                profile.board_type == "vive_tracker"
-                and info.file_sha256.lower() != VIVE_TRACKER_2_SLEEP_FPGA_SHA256
-            ):
-                raise SyncError(
-                    f"{fw_path.name} SHA-256({info.file_sha256[:12]}...)이 검증된 "
-                    f"Valve CB132 v2.26 화이트리스트({VIVE_TRACKER_2_SLEEP_FPGA_SHA256[:12]}...)와 일치하지 않습니다."
-                )
-        fpga_files[profile.board_type] = info
+        except SyncError as exc:
+            board_errors[profile.board_type] = str(exc)
+
+    failed_required = [bt for bt in req_boards if bt in board_errors]
+    if failed_required:
+        if not allow_partial or len(failed_required) == len(req_boards):
+            raise SyncError("\n".join(board_errors[bt] for bt in failed_required))
 
     return AuroraSyncResult(
         tag_name=tag_name,
@@ -861,6 +974,7 @@ def sync_aurora_fpga(
         asset_sha256=actual_sha,
         extracted_dir=target_dir,
         fpga_files=fpga_files,
+        board_errors=board_errors,
     )
 
 

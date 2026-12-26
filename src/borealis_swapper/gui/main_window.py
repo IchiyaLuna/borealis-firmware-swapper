@@ -1178,20 +1178,42 @@ class MainWindow(QMainWindow):
         if self._pending_chained_swap is not None:
             req = self._pending_chained_swap
             self._pending_chained_swap = None
-            self.append_log("펌웨어 준비 완료 — 자동으로 플래싱 단계를 시작합니다.")
+            if outcome.used_verified_fallback:
+                self.append_log(
+                    f"최신 master 빌드 실패로 검증된 안전 커밋({outcome.source.commit.short_sha})으로 "
+                    "폴백 준비 완료 — 자동으로 플래싱 단계를 시작합니다."
+                )
+            else:
+                self.append_log("펌웨어 준비 완료 — 자동으로 플래싱 단계를 시작합니다.")
             self._launch_swap_worker(req)
             return
 
         built_boards_label = " · ".join(
             ALL_PROFILES[bt].display_name for bt in outcome.artifacts if bt in ALL_PROFILES
         ) or " · ".join(p.display_name for p in POC_PROFILES)
+        if outcome.used_verified_fallback:
+            failed_short = (outcome.failed_master_sha or "")[:7] or "master"
+            done_headline = "검증된 안전 커밋으로 펌웨어 준비 완료"
+            done_subtext = (
+                f"최신 master({failed_short}) 빌드에 실패하여 검증된 기준 커밋 "
+                f"{outcome.source.commit.short_sha} 및 Aurora {outcome.aurora.tag_name}로 안전 폴백했습니다."
+            )
+        else:
+            done_headline = "Borealis + Aurora 펌웨어 준비 완료"
+            done_subtext = (
+                f"커밋 {outcome.source.commit.short_sha} 및 Aurora {outcome.aurora.tag_name} 검증을 마쳤습니다. "
+                "이제 홈 화면에서 원하는 기기에 바로 적용할 수 있습니다."
+            )
+        if outcome.aurora.board_errors:
+            isolated = ", ".join(
+                ALL_PROFILES[bt].display_name if bt in ALL_PROFILES else bt
+                for bt in outcome.aurora.board_errors
+            )
+            done_subtext += f" (주의: {isolated}의 Aurora FPGA는 검증 실패로 격리되었습니다 — 상세 로그 확인)"
         self.progress_view.apply_state(
             make_done_focus_state(
-                headline="Borealis + Aurora 펌웨어 준비 완료",
-                subtext=(
-                    f"커밋 {outcome.source.commit.short_sha} 및 Aurora {outcome.aurora.tag_name} 검증을 마쳤습니다. "
-                    "이제 홈 화면에서 원하는 기기에 바로 적용할 수 있습니다."
-                ),
+                headline=done_headline,
+                subtext=done_subtext,
                 target_summary=f"{built_boards_label} 준비 완료",
                 can_flash_another=False,
             )

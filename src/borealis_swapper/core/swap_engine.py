@@ -1308,9 +1308,10 @@ class SwapEngine:
             if after_mode != "ready_app":
                 raise SwapError(
                     "안전 차단: Borealis Application 플래싱 후 장치가 정상 부팅하지 않고 Bootloader(28DE:2301)로 복귀했습니다!\n"
-                    "이는 선택한 보드 타겟과 실제 기기의 HWID가 불일치하여 Borealis의 BOARD_ACCEPTS()가 "
-                    "핀·FPGA 구동 전 장치를 안전하게 보호했을 가능성이 높습니다.\n"
-                    "잘못된 FPGA(CB132/BG121)가 구워지지 않도록 iCE40 단계를 중단했습니다. 올바른 기종을 선택해 다시 시도하세요."
+                    "가능한 원인: (1) 선택한 보드 타겟과 실제 기기의 HWID가 불일치하여 Borealis의 BOARD_ACCEPTS()가 "
+                    "핀·FPGA 구동 전 장치를 안전하게 보호함, 또는 (2) 기기에 이미 손상되거나 보드에 맞지 않는 FPGA가 "
+                    "저장되어 있어 Borealis가 파란 LED 3초 점멸 후 Bootloader로 복귀함.\n"
+                    "잘못된 FPGA(CB132/BG121)가 구워지지 않도록 iCE40 단계를 중단했습니다. 올바른 기종 선택 여부를 먼저 확인해 주세요."
                 )
             after_app_rep, after_app_dev, mid_snap, working_path = self._verify_live_hwid(
                 after_app_rep,

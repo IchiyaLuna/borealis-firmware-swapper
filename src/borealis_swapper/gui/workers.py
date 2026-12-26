@@ -18,23 +18,19 @@ from borealis_swapper.core.app_updater import (
     check_app_update,
     download_and_verify_app_update,
 )
+from borealis_swapper.core.build_pipeline import (
+    SyncAndBuildOutcome,
+    run_sync_and_build,
+    try_reuse_cached_build,
+)
 from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
-from borealis_swapper.core.fw_format import inspect_fw_file
 from borealis_swapper.core.github_sync import (
-    AuroraSyncResult,
-    SourceSyncResult,
     StockDumpSyncResult,
     UpstreamUpdateStatus,
     check_upstream_updates,
-    sync_aurora_fpga,
-    sync_borealis_source,
     sync_stock_firmware_dump,
 )
-from borealis_swapper.core.native_builder import (
-    BuildArtifact,
-    build_borealis_firmware,
-    ensure_toolchain,
-)
+from borealis_swapper.core.native_builder import BuildArtifact
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
 from borealis_swapper.core.swap_engine import SwapEngine, SwapPlan, SwapResult
@@ -521,14 +517,6 @@ class AppUpdateDownloadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-@dataclass(frozen=True)
-class SyncAndBuildOutcome:
-    source: SourceSyncResult
-    aurora: AuroraSyncResult
-    artifacts: dict[str, BuildArtifact]
-    reused_boards: tuple[str, ...] = ()
-
-
 class SyncAndBuildWorker(QThread):
     log_line = Signal(str)
     progress = Signal(str, int, int)
@@ -542,47 +530,23 @@ class SyncAndBuildWorker(QThread):
         board_types: tuple[str, ...],
         *,
         force_rebuild: bool = False,
+        commit_sha: str | None = None,
+        allow_verified_fallback: bool = True,
     ) -> None:
         super().__init__()
         self.paths = paths
         self.store = store
         self.board_types = board_types
         self.force_rebuild = force_rebuild
+        self.commit_sha = commit_sha
+        self.allow_verified_fallback = allow_verified_fallback
 
     def _try_reuse_cached_build(self, board_type: str, commit_sha: str) -> BuildArtifact | None:
-        if self.force_rebuild:
-            return None
-        rec = self.store.find_build_by_commit(board_type, commit_sha)
-        if not rec:
-            return None
-        fw_path = Path(str(rec.get("fw_path") or ""))
-        bin_path = Path(str(rec.get("bin_path") or ""))
-        if not fw_path.is_file() or not bin_path.is_file():
-            return None
-        info = inspect_fw_file(fw_path)
-        if (
-            not info.is_valid
-            or len(info.footers) != 1
-            or not info.vector_table_valid
-            or not info.is_borealis_app
-            or info.raw_crc32 is None
-        ):
-            return None
-        expected_sha = str(rec.get("fw_sha256") or "").lower()
-        expected_crc = str(rec.get("app_raw_crc32") or "").lower()
-        if expected_sha and info.file_sha256.lower() != expected_sha:
-            return None
-        if expected_crc and f"0x{info.raw_crc32:08X}".lower() != expected_crc:
-            return None
-        return BuildArtifact(
-            board_type=board_type,
-            commit_sha=commit_sha,
-            build_epoch=int(rec.get("build_epoch") or 0),
-            elf_path=fw_path.with_suffix(".elf"),
-            bin_path=bin_path,
-            fw_path=fw_path,
-            fw_info=info,
-            size_summary="",
+        return try_reuse_cached_build(
+            self.store,
+            board_type,
+            commit_sha,
+            force_rebuild=self.force_rebuild,
         )
 
     def run(self) -> None:
@@ -593,101 +557,17 @@ class SyncAndBuildWorker(QThread):
             def log(msg: str) -> None:
                 self.log_line.emit(msg)
 
-            log("1) GitHub에서 Borealis 최신 소스 동기화 중...")
-            src_res = sync_borealis_source(self.paths.repo_dir, progress=prog)
-            log(
-                f"   소스 준비 완료: {src_res.commit.short_sha} "
-                f"({src_res.commit.date_iso}, 방식={src_res.method}) — {src_res.commit.message}"
+            outcome = run_sync_and_build(
+                self.paths,
+                self.store,
+                self.board_types,
+                force_rebuild=self.force_rebuild,
+                commit_sha=self.commit_sha,
+                allow_verified_fallback=self.allow_verified_fallback,
+                progress=prog,
+                log=log,
             )
-            self.store.record_source(
-                src_res.commit.sha,
-                src_res.commit.timestamp_epoch,
-                src_res.commit.message,
-                src_res.method,
-            )
-
-            log("2) GitHub Releases에서 Aurora FPGA 비트스트림 확인 중...")
-            aur_res = sync_aurora_fpga(self.paths.aurora_dir, progress=prog)
-            files_meta = {}
-            for bt, info in aur_res.fpga_files.items():
-                files_meta[bt] = {
-                    "path": str(info.path),
-                    "file_sha256": info.file_sha256,
-                    "file_crc32": f"0x{info.file_crc32:08X}",
-                    "raw_crc32": f"0x{info.raw_crc32:08X}" if info.raw_crc32 is not None else "",
-                    "aurora_design": info.aurora_design,
-                    "fpga_part": info.ice40_header.part if info.ice40_header else "",
-                }
-                prof = ALL_PROFILES.get(bt)
-                fpga_part = info.ice40_header.part if info.ice40_header else ""
-                if prof is not None and prof.requires_unpatched_fpga_for_sleep:
-                    log(
-                        f"   Valve CB132 v2.26 검증 완료 [{bt}]: {info.path.name if info.path else ''} "
-                        f"(미패치 순정, TS4231 절전용, {fpga_part}, SHA256={info.file_sha256[:12]}...)"
-                    )
-                else:
-                    log(
-                        f"   Aurora 검증 완료 [{bt}]: {info.path.name if info.path else ''} "
-                        f"(design v{info.aurora_design}, {fpga_part}, SHA256={info.file_sha256[:12]}...)"
-                    )
-            self.store.record_aurora(
-                aur_res.tag_name,
-                aur_res.asset_name,
-                aur_res.asset_sha256,
-                aur_res.extracted_dir,
-                files_meta,
-            )
-
-            artifacts: dict[str, BuildArtifact] = {}
-            reused_boards: list[str] = []
-            need_build: list[str] = []
-            targets = self.board_types or tuple(p.board_type for p in POC_PROFILES)
-
-            for bt in targets:
-                cached = self._try_reuse_cached_build(bt, src_res.commit.sha)
-                if cached is not None:
-                    artifacts[bt] = cached
-                    reused_boards.append(bt)
-                    log(
-                        f"   [{bt}] 커밋 {src_res.commit.short_sha}의 검증된 로컬 빌드 재사용 "
-                        f"(raw CRC-32=0x{cached.fw_info.raw_crc32:08X}, 재컴파일 생략)"
-                    )
-                else:
-                    need_build.append(bt)
-
-            if need_build:
-                log("3) 네이티브 ARM LLVM 툴체인(ATfE 23.1.0) 확인 중...")
-                toolchain = ensure_toolchain(self.paths.toolchains_dir, progress=prog, log=log)
-
-                for bt in need_build:
-                    out_dir = self.paths.builds_dir / f"{bt}_{src_res.commit.short_sha}"
-                    art = build_borealis_firmware(
-                        repo_dir=src_res.repo_dir,
-                        board_type=bt,
-                        output_dir=out_dir,
-                        toolchain=toolchain,
-                        commit_sha=src_res.commit.sha,
-                        build_epoch=src_res.commit.timestamp_epoch or None,
-                        progress=prog,
-                        log=log,
-                    )
-                    self.store.record_build(
-                        board_type=bt,
-                        commit_sha=art.commit_sha,
-                        build_epoch=art.build_epoch,
-                        fw_path=art.fw_path,
-                        bin_path=art.bin_path,
-                        app_raw_size=art.fw_info.raw_size or 0,
-                        app_raw_crc32=art.fw_info.raw_crc32 or 0,
-                        fw_sha256=art.fw_info.file_sha256,
-                    )
-                    artifacts[bt] = art
-            else:
-                log("3) 모든 대상 보드가 최신 커밋 빌드를 이미 보유하고 있어 컴파일을 생략했습니다.")
-
-            self.succeeded.emit(
-                SyncAndBuildOutcome(src_res, aur_res, artifacts, tuple(reused_boards))
-            )
+            self.succeeded.emit(outcome)
         except Exception as exc:
             self.log_line.emit(traceback.format_exc())
             self.failed.emit(str(exc))

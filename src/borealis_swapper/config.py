@@ -21,6 +21,12 @@ BOREALIS_REPO_URL = f"https://github.com/{BOREALIS_OWNER}/{BOREALIS_REPO}"
 BOREALIS_GIT_URL = f"{BOREALIS_REPO_URL}.git"
 BOREALIS_API_BASE = f"https://api.github.com/repos/{BOREALIS_OWNER}/{BOREALIS_REPO}"
 
+# Last audited & verified `Nyabsi/Borealis` master commit compatible with native_builder,
+# linker.ld memory map, Watchman `.fw` format, and HID/console parsers.
+# Used as an automatic Fail-Closed fallback if a new unverified master commit breaks builds.
+VERIFIED_BOREALIS_COMMIT = "bcee7b0abc55285e70329fcc818c3b054cdb5446"
+VERIFIED_BOREALIS_COMMIT_DATE = "2026-12-26T08:10:03Z"
+
 # This companion tool's own GitHub repository (for self-update check & install)
 APP_GITHUB_OWNER = "IchiyaLuna"
 APP_GITHUB_REPO = "borealis-firmware-swapper"

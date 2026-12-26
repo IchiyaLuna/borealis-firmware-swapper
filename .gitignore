@@ -34,3 +34,5 @@ desktop.ini
 # Logs & temp files
 *.log
 *.tmp
+.canary-work/
+.canary-toolchains/
