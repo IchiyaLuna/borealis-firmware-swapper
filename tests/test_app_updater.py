@@ -140,6 +140,44 @@ class TestAppUpdater(unittest.TestCase):
             assert st_pre.latest_release is not None
             self.assertEqual(st_pre.latest_release.tag_name, "v1.3.0-rc.1")
 
+    def test_v1_1_0_to_v2_0_0_upgrade_compatible_with_release_tag_title_format(self) -> None:
+        v2_release = [
+            {
+                "tag_name": "v2.0.0",
+                "draft": False,
+                "prerelease": False,
+                "name": "Release v2.0.0",
+                "body": "## Borealis Firmware Swapper v2.0.0\n\nMulti-device selective swap & redesigned UI.",
+                "html_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v2.0.0",
+                "published_at": "2026-12-26T09:00:00Z",
+                "assets": [
+                    {
+                        "name": "BorealisSwapper.exe",
+                        "size": 24000000,
+                        "browser_download_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v2.0.0/BorealisSwapper.exe",
+                        "digest": "sha256:" + ("d" * 64),
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "size": 90,
+                        "browser_download_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v2.0.0/SHA256SUMS.txt",
+                    },
+                ],
+            }
+        ]
+        with patch("borealis_swapper.core.app_updater._http_json", return_value=v2_release):
+            st = check_app_update(current_version="1.1.0", include_prerelease=False)
+            self.assertTrue(st.update_available)
+            assert st.latest_release is not None
+            self.assertEqual(st.latest_release.tag_name, "v2.0.0")
+            self.assertEqual(st.latest_release.version, "2.0.0")
+            self.assertEqual(st.latest_release.title, "Release v2.0.0")
+            self.assertIn("## Borealis Firmware Swapper v2.0.0", st.latest_release.body)
+            self.assertTrue(st.latest_release.has_verifiable_exe)
+
+            st_same = check_app_update(current_version="2.0.0", include_prerelease=False)
+            self.assertFalse(st_same.update_available)
+
     def test_download_verifies_dual_sha256_pe_header_and_caches(self) -> None:
         fake_exe = b"MZ" + b"\x90" * 512
         exe_sha = _sha256(fake_exe)

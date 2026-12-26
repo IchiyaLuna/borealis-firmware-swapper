@@ -69,6 +69,8 @@ jobs:
         run: |
           SHA_LINE="$(cat release-assets/SHA256SUMS.txt)"
           NOTES=$(cat <<EOF
+          ## Borealis Firmware Swapper ${TAG_NAME}
+
           Windows standalone GUI executable built automatically via GitHub Actions (\`windows-latest\`).
 
           > **Unofficial Companion Tool** for [Nyabsi/Borealis](https://github.com/Nyabsi/Borealis).
@@ -101,7 +103,7 @@ jobs:
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
-              --title "Borealis Firmware Swapper $TAG_NAME" \
+              --title "Release $TAG_NAME" \
               --notes "$NOTES" \
               --generate-notes \
               "${EXTRA_ARGS[@]}" \

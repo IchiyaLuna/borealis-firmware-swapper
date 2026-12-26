@@ -61,13 +61,16 @@ from borealis_swapper.core.usb_scanner import (
     VALVE_VID,
     WATCHMAN_V3_APP_PID,
     WATCHMAN_V3_BOOTLOADER_PID,
+    InterlockReport,
     RawHidEntry,
+    UsbSteamVrDevice,
     evaluate_interlock,
     is_unique_serial,
 )
 from borealis_swapper.core.watchman_hid import (
     R_CONF_PIECE,
     R_CONF_START,
+    DeviceSnapshot,
     WatchmanClient,
     WatchmanHidError,
 )
@@ -396,8 +399,8 @@ class TestAdversarialFailsafes(unittest.TestCase):
         with self.assertRaises(WatchmanHidError):
             cli.write_stored_config(b"not-valid-zlib")
 
-    # ------------------------------------------------------------------ 5. TOCTOU Interlock Break
-    def test_toctou_extra_device_plugged_in_before_lwu_aborts_immediately(self) -> None:
+    # ------------------------------------------------------------------ 5. Multi-Device TOCTOU & Issue #8 Attacks
+    def test_toctou_second_bootloader_and_diff_topology_and_bw3_and_hmd_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             paths = AppPaths(root=root / "data")
@@ -414,14 +417,14 @@ class TestAdversarialFailsafes(unittest.TestCase):
             aurora_v3 = root / "aurora-vive3.fw"
             aurora_v3.write_bytes(make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=2))
 
-            state = _MockDeviceState(0x84020109, 0x11111111, False, None)
+            # Attack 5A: Another 28DE:2301 Bootloader appears right after backup (before 0x16 / lwu) -> ABORT!
+            state_a = _MockDeviceState(0x84020109, 0x11111111, False, None)
             lwu_calls = 0
 
-            class _PlugHmdDuringBackupClient(_MockWatchmanClient):
+            class _PlugBootloaderDuringBackupClient(_MockWatchmanClient):
                 def read_stored_config(self) -> tuple[bytes, str]:
                     res = super().read_stored_config()
-                    # Adversary plugs in Bigscreen Beyond HMD right after Step 1 passed!
-                    state.extra_device = True
+                    state_a.extra_bootloader = True
                     return res
 
             def lwu_runner(_cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
@@ -429,22 +432,232 @@ class TestAdversarialFailsafes(unittest.TestCase):
                 lwu_calls += 1
                 return 0, "OK"
 
-            engine = SwapEngine(
+            engine_a = SwapEngine(
                 paths=paths,
                 store=store,
                 steamvr=steamvr,
-                interlock_fn=state.interlock,
-                client_factory=lambda _p, _s: _PlugHmdDuringBackupClient(state),  # type: ignore[arg-type,return-value]
+                interlock_fn=state_a.interlock,
+                client_factory=lambda _p, _s: _PlugBootloaderDuringBackupClient(state_a),  # type: ignore[arg-type,return-value]
                 lwu_runner=lwu_runner,
                 sleep_fn=lambda _s: None,
             )
-
             with self.assertRaisesRegex(SwapError, "TOCTOU"):
-                engine.execute_swap(
+                engine_a.execute_swap(
+                    SwapPlan(
+                        "borealis",
+                        "vive_tracker_ver3",
+                        aurora_v3,
+                        borealis_v3,
+                        target_device_key=f"28de:2300:{state_a.serial}",
+                    ),
+                    log=lambda _m: None,
+                )
+            self.assertEqual(lwu_calls, 0)
+
+            # Attack 5B: Non-target 28DE:2300 disappears while LHR BL appears -> diff topology proof FAILS!
+            target_b = _MockDeviceState(0x84020109, 0x11111111, False, None)
+            target_b.serial = "LHR-TARGET1"
+            bystander_present = {"alive": True}
+            bl_serial_override = {"serial": "LHR BL"}
+            lwu_calls_b = 0
+
+            def interlock_b() -> InterlockReport:
+                devs: list[UsbSteamVrDevice] = []
+                if bystander_present["alive"]:
+                    devs.append(
+                        UsbSteamVrDevice(
+                            device_key="28de:2300:LHR-BYSTND",
+                            vid=VALVE_VID,
+                            pid=WATCHMAN_V3_APP_PID,
+                            serial="LHR-BYSTND",
+                            product_string="Watchman",
+                            manufacturer_string="Valve",
+                            primary_path="mock://byst",
+                            interface_paths=((0, "mock://byst"),),
+                            kind="watchman_v3_app",
+                        )
+                    )
+                if target_b.mode == "ready_bootloader":
+                    devs.append(
+                        UsbSteamVrDevice(
+                            device_key="28de:2301:mock://bl",
+                            vid=VALVE_VID,
+                            pid=WATCHMAN_V3_BOOTLOADER_PID,
+                            serial=bl_serial_override["serial"],
+                            product_string="Watchman Bootloader",
+                            manufacturer_string="Valve",
+                            primary_path="mock://bl",
+                            interface_paths=((0, "mock://bl"),),
+                            kind="watchman_v3_bootloader",
+                        )
+                    )
+                else:
+                    devs.append(
+                        UsbSteamVrDevice(
+                            device_key="28de:2300:LHR-TARGET1",
+                            vid=VALVE_VID,
+                            pid=WATCHMAN_V3_APP_PID,
+                            serial="LHR-TARGET1",
+                            product_string="Watchman",
+                            manufacturer_string="Valve",
+                            primary_path="mock://tgt",
+                            interface_paths=((0, "mock://tgt"),),
+                            kind="watchman_v3_app",
+                        )
+                    )
+                return InterlockReport(
+                    devices=tuple(devs),
+                    steamvr_running=False,
+                    steamvr_processes=(),
+                    safe_for_flash=True,
+                    safe_mode="ready_multi" if len(devs) > 1 else target_b.mode,
+                    target_device=devs[0] if len(devs) == 1 else None,
+                    block_reasons=(),
+                )
+
+            class _DropBystanderOnRebootClient(_MockWatchmanClient):
+                def restart(self, bootloader: bool = False) -> None:
+                    target_b.mode = "ready_bootloader"
+                    bystander_present["alive"] = False  # Adversary/glitch drops non-target 2300!
+
+            def lwu_runner_b(_cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+                nonlocal lwu_calls_b
+                lwu_calls_b += 1
+                return 0, "OK"
+
+            engine_b = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=interlock_b,
+                client_factory=lambda _p, _s: _DropBystanderOnRebootClient(target_b),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_runner_b,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaisesRegex(SwapError, "차분 토폴로지 증명 실패|비대상 Watchman v3"):
+                engine_b.execute_swap(
+                    SwapPlan(
+                        "borealis",
+                        "vive_tracker_ver3",
+                        aurora_v3,
+                        borealis_v3,
+                        target_device_key="28de:2300:LHR-TARGET1",
+                    ),
+                    log=lambda _m: None,
+                )
+            self.assertEqual(lwu_calls_b, 0)
+
+            # Attack 5C: Bootloader reports a DIFFERENT unique serial -> BLOCKED before -mw3!
+            target_b.mode = "ready_app"
+            bystander_present["alive"] = True
+            bl_serial_override["serial"] = "LHR-WRONG99"
+
+            class _WrongSerialBootloaderClient(_MockWatchmanClient):
+                def restart(self, bootloader: bool = False) -> None:
+                    target_b.mode = "ready_bootloader"
+
+            engine_c = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=interlock_b,
+                client_factory=lambda _p, _s: _WrongSerialBootloaderClient(target_b),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_runner_b,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaisesRegex(SwapError, "시리얼이 대상 기기와 불일치"):
+                engine_c.execute_swap(
+                    SwapPlan(
+                        "borealis",
+                        "vive_tracker_ver3",
+                        aurora_v3,
+                        borealis_v3,
+                        target_device_key="28de:2300:LHR-TARGET1",
+                    ),
+                    log=lambda _m: None,
+                )
+            self.assertEqual(lwu_calls_b, 0)
+
+            # Attack 5D: Multiple 28DE:2300 connected & 0x16 fails without 2301 -> -bw3 MUST NEVER RUN!
+            target_b.mode = "ready_app"
+            bystander_present["alive"] = True
+            bw3_called = False
+
+            class _Failing0x16Client(_MockWatchmanClient):
+                def restart(self, bootloader: bool = False) -> None:
+                    raise WatchmanHidError("0x16 rejected")
+
+            def lwu_check_no_bw3(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+                nonlocal bw3_called
+                if "-bw3" in cmd:
+                    bw3_called = True
+                return 0, "OK"
+
+            engine_d = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=interlock_b,
+                client_factory=lambda _p, _s: _Failing0x16Client(target_b),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_check_no_bw3,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaisesRegex(SwapError, "`-bw3` 대체를 차단"):
+                engine_d.execute_swap(
+                    SwapPlan(
+                        "borealis",
+                        "vive_tracker_ver3",
+                        aurora_v3,
+                        borealis_v3,
+                        target_device_key="28de:2300:LHR-TARGET1",
+                    ),
+                    log=lambda _m: None,
+                )
+            self.assertFalse(bw3_called, "-bw3 MUST NEVER run when other 28DE:2300 devices are connected!")
+
+            # Attack 5E: 28DE:2300 HMD (device_class == "hmd") even with Vive Tracker 3.0 HWID -> BLOCKED!
+            state_e = _MockDeviceState(0x84020109, 0x11111111, False, None)
+            lwu_calls_e = 0
+
+            class _SpoofedHmdClient(_MockWatchmanClient):
+                def inspect_device(self) -> DeviceSnapshot:
+                    base = super().inspect_device()
+                    return DeviceSnapshot(
+                        serial=base.serial,
+                        usb_path=base.usb_path,
+                        version_report=base.version_report,
+                        identity=base.identity,
+                        console_info=base.console_info,
+                        flash_regions=base.flash_regions,
+                        aurora_design_log=base.aurora_design_log,
+                        beam_status=base.beam_status,
+                        battery=base.battery,
+                        device_class="hmd",
+                        model_number="Beyond 2e",
+                        manufacturer="Bigscreen",
+                        console_skipped=True,
+                    )
+
+            def lwu_runner_e(_cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+                nonlocal lwu_calls_e
+                lwu_calls_e += 1
+                return 0, "OK"
+
+            engine_e = SwapEngine(
+                paths=paths,
+                store=store,
+                steamvr=steamvr,
+                interlock_fn=state_e.interlock,
+                client_factory=lambda _p, _s: _SpoofedHmdClient(state_e),  # type: ignore[arg-type,return-value]
+                lwu_runner=lwu_runner_e,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaisesRegex(SwapError, "보호 잠금"):
+                engine_e.execute_swap(
                     SwapPlan("borealis", "vive_tracker_ver3", aurora_v3, borealis_v3),
                     log=lambda _m: None,
                 )
-            self.assertEqual(lwu_calls, 0, "lwu MUST NEVER execute once another USB device appears!")
+            self.assertEqual(lwu_calls_e, 0)
 
     # ------------------------------------------------------------------ 6. USB Interlock Bypass Attacks
     def test_interlock_blocks_placeholder_and_collided_serials_and_process_check_failure(self) -> None:
@@ -453,7 +666,7 @@ class TestAdversarialFailsafes(unittest.TestCase):
         self.assertFalse(is_unique_serial("00000000"))
         self.assertTrue(is_unique_serial("LHR-99887766"))
 
-        # Two physical devices in bootloader BOTH reporting placeholder serial "LHR BL"
+        # Two physical devices in bootloader BOTH reporting placeholder serial "LHR BL" -> BLOCKED!
         two_bl = [
             RawHidEntry(VALVE_VID, WATCHMAN_V3_BOOTLOADER_PID, "LHR BL", "Watchman BL", "Valve", 0, r"\\?\hid#vid_28de&pid_2301#7&aaa"),
             RawHidEntry(VALVE_VID, WATCHMAN_V3_BOOTLOADER_PID, "LHR BL", "Watchman BL", "Valve", 0, r"\\?\hid#vid_28de&pid_2301#7&bbb"),
@@ -462,7 +675,7 @@ class TestAdversarialFailsafes(unittest.TestCase):
         self.assertFalse(rep.safe_for_flash)
         self.assertEqual(len(rep.devices), 2)
 
-        # Two physical devices reporting the SAME real-looking serial (duplicate interface 0!)
+        # Two physical devices reporting the SAME real-looking serial (duplicate interface 0!) -> BLOCKED!
         collided = [
             RawHidEntry(VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-DUPE1234", "Watchman", "Valve", 0, r"\\?\hid#vid_28de&pid_2300&mi_00#7&aaa"),
             RawHidEntry(VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-DUPE1234", "Watchman", "Valve", 0, r"\\?\hid#vid_28de&pid_2300&mi_00#7&bbb"),
@@ -471,14 +684,17 @@ class TestAdversarialFailsafes(unittest.TestCase):
         self.assertFalse(rep_col.safe_for_flash)
         self.assertEqual(len(rep_col.devices), 2)
 
-        # Unlisted VID device with Lighthouse product string alongside a valid tracker -> BLOCKED!
+        # Unlisted VID device with Lighthouse product string alongside a valid tracker ->
+        # safely separated into other_vr_devices (never treated as flashable Watchman v3 target)
         unlisted_hmd = [
             RawHidEntry(VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-11223344", "Watchman", "Valve", 0, r"\\?\hid#vid_28de&pid_2300&mi_00#7&aaa"),
             RawHidEntry(0x1234, 0x5678, "HMD-001", "Custom Lighthouse HMD", "AcmeVR", 0, r"\\?\hid#vid_1234&pid_5678#7&ccc"),
         ]
         rep_hmd = evaluate_interlock(unlisted_hmd, process_detector=lambda: ())
-        self.assertFalse(rep_hmd.safe_for_flash)
-        self.assertEqual(len(rep_hmd.devices), 2)
+        self.assertTrue(rep_hmd.safe_for_flash)
+        self.assertEqual(len(rep_hmd.watchman_v3_devices), 1)
+        self.assertEqual(len(rep_hmd.other_vr_devices), 1)
+        self.assertEqual(rep_hmd.other_vr_devices[0].vid, 0x1234)
 
         # Fail-CLOSED when process detector fails!
         one_tracker = [
@@ -486,6 +702,7 @@ class TestAdversarialFailsafes(unittest.TestCase):
         ]
         rep_fail = evaluate_interlock(one_tracker, process_detector=lambda: (PROCESS_CHECK_FAILED_SENTINEL,))
         self.assertFalse(rep_fail.safe_for_flash)
+        self.assertTrue(rep_fail.process_check_failed)
         self.assertTrue(any("Fail-Closed" in r for r in rep_fail.block_reasons))
 
     # ------------------------------------------------------------------ 7. Build & Supply-Chain Attacks

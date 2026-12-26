@@ -21,10 +21,14 @@ Key irreversible-brick defenses:
 
 from __future__ import annotations
 
+import codecs
 import hashlib
+import inspect
 import json
 import os
+import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,19 +44,43 @@ from borealis_swapper.core.fw_format import (
 )
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
-from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock, is_unique_serial
+from borealis_swapper.core.usb_scanner import (
+    InterlockReport,
+    UsbSteamVrDevice,
+    evaluate_interlock,
+    find_app_serial_collisions,
+    is_unique_serial,
+)
 from borealis_swapper.core.watchman_hid import (
     DeviceSnapshot,
     RadioFirmwareStatus,
     WatchmanClient,
     WatchmanHidError,
+    parse_stored_config_metadata,
 )
 
 LogCallback = Callable[[str], None]
 StepCallback = Callable[[int, int, str], None]
+LwuProgressCallback = Callable[[int, str], None]
 LwuRunner = Callable[[list[str], dict[str, str]], tuple[int, str]]
 InterlockProvider = Callable[[], InterlockReport]
 ClientFactory = Callable[[str, str], WatchmanClient]
+
+BOOTLOADER_REBOOT_PROBE_S = 2.5
+BOOTLOADER_REBOOT_POLL_S = 0.25
+BOOTLOADER_PNP_SETTLE_S = 1.0
+LWU_TIMEOUT_S = 90.0
+
+_LWU_PERCENT_RE = re.compile(r"(\d{1,3})(?:\.\d+)?\s*%")
+
+
+def parse_lwu_progress_percent(line: str) -> int | None:
+    """Extract a clamped 0..100 completion percentage from `lighthouse_watchman_update` output."""
+    matches = _LWU_PERCENT_RE.findall(line)
+    if not matches:
+        return None
+    val = int(matches[-1])
+    return max(0, min(100, val))
 
 
 class SwapError(RuntimeError):
@@ -68,6 +96,19 @@ class SwapPlan:
     commit_sha: str | None = None
     aurora_tag: str | None = None
     allow_bootloader_entry: bool = False  # True when recovering a device already in 28DE:2301
+    target_device_key: str | None = None
+    target_serial: str | None = None
+    target_hid_path: str | None = None
+
+
+@dataclass(frozen=True)
+class RebootTopologyBaseline:
+    """Topology snapshot captured immediately before entering or flashing a Bootloader."""
+
+    target_device_key: str | None
+    target_serial: str
+    other_app_keys: frozenset[str]
+    started_from_bootloader: bool = False
 
 
 @dataclass(frozen=True)
@@ -82,27 +123,94 @@ class SwapResult:
     warnings: tuple[str, ...]
 
 
-def _default_lwu_runner(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
+def _default_lwu_runner_streaming(
+    cmd: list[str],
+    env: dict[str, str],
+    *,
+    cwd: Path | None = None,
+    on_line: Callable[[str], None] | None = None,
+    timeout_s: float = LWU_TIMEOUT_S,
+) -> tuple[int, str]:
     try:
-        cp = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
+            cwd=str(cwd) if cwd is not None else None,
             env=env,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=90,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return cp.returncode, (cp.stdout + "\n" + cp.stderr).strip()
+    except OSError as exc:
+        raise SwapError(f"lighthouse_watchman_update 실행 실패: {exc}") from exc
+
+    lines: list[str] = []
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def _emit_line(raw_line: str) -> None:
+        cleaned = raw_line.strip()
+        if not cleaned:
+            return
+        lines.append(cleaned)
+        if on_line is not None:
+            on_line(cleaned)
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        buf = ""
+        try:
+            while True:
+                chunk = proc.stdout.read(256)
+                if not chunk:
+                    break
+                buf += decoder.decode(chunk, final=False)
+                while True:
+                    nl = buf.find("\n")
+                    cr = buf.find("\r")
+                    idxs = [i for i in (nl, cr) if i >= 0]
+                    if not idxs:
+                        break
+                    cut = min(idxs)
+                    _emit_line(buf[:cut])
+                    buf = buf[cut + 1 :]
+            buf += decoder.decode(b"", final=True)
+            if buf:
+                _emit_line(buf)
+        except OSError:
+            pass
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+    try:
+        rc = proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        reader_thread.join(timeout=2)
         raise SwapError(
             "lighthouse_watchman_update 응답 시간 초과(90초). "
             "USB 연결 상태를 확인하고 기기가 Bootloader 모드(빨간 LED 고속 점멸, 28DE:2301)에 있다면 "
             "재시도로 복구할 수 있습니다."
         ) from exc
-    except OSError as exc:
-        raise SwapError(f"lighthouse_watchman_update 실행 실패: {exc}") from exc
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    reader_thread.join(timeout=2)
+    return rc, "\n".join(lines)
+
+
+def _default_lwu_runner(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
+    cwd = Path(cmd[0]).parent if cmd else None
+    return _default_lwu_runner_streaming(cmd, env, cwd=cwd)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -132,8 +240,10 @@ class SwapEngine:
         steamvr: SteamVrInstallation,
         interlock_fn: InterlockProvider = evaluate_interlock,
         client_factory: ClientFactory = WatchmanClient.open,
-        lwu_runner: LwuRunner = _default_lwu_runner,
+        lwu_runner: LwuRunner | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        platform_name: str | None = None,
     ) -> None:
         self.paths = paths
         self.store = store
@@ -142,6 +252,12 @@ class SwapEngine:
         self.client_factory = client_factory
         self.lwu_runner = lwu_runner
         self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        self._platform_name = os.name if platform_name is None else platform_name
+
+    @property
+    def _is_windows(self) -> bool:
+        return self._platform_name == "nt"
 
     def _lwu_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -151,81 +267,397 @@ class SwapEngine:
             env["LD_LIBRARY_PATH"] = f"{lp}:{prev}" if prev else lp
         return env
 
-    def _assert_interlock(self, expected_modes: set[str], stage_label: str) -> InterlockReport:
-        """Re-check single-device + SteamVR-closed interlock immediately before any destructive step."""
-        rep = self.interlock_fn()
-        if not rep.safe_for_flash or rep.target_device is None:
+    def _assert_processes_safe(self, rep: InterlockReport, stage_label: str) -> None:
+        if rep.process_check_failed or rep.steamvr_running:
             raise SwapError(
                 f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지):\n"
-                + ("\n".join(rep.block_reasons) or "단일 기기 연결이 깨졌습니다.")
+                + ("\n".join(rep.block_reasons) or "경합 VR 프로세스가 감지되었습니다.")
             )
-        if rep.safe_mode not in expected_modes:
-            raise SwapError(
-                f"[{stage_label}] 실행 직전 장치 모드 불일치: "
-                f"expected={sorted(expected_modes)}, actual={rep.safe_mode}"
-            )
-        return rep
 
-    def _run_lwu(
+    def _resolve_initial_target(
+        self,
+        plan: SwapPlan,
+        stage_label: str,
+    ) -> tuple[InterlockReport, UsbSteamVrDevice]:
+        """Resolve and validate the exact selected Watchman v3 target before flashing."""
+        rep = self.interlock_fn()
+        self._assert_processes_safe(rep, stage_label)
+
+        if len(rep.bootloader_devices) >= 2:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                f"Bootloader(28DE:2301) 기기가 {len(rep.bootloader_devices)}대 동시에 연결되어 있습니다."
+            )
+        if find_app_serial_collisions(rep.app_devices):
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                "동일 시리얼을 보고하는 Watchman v3 기기가 2대 이상 감지되었습니다."
+            )
+        if not rep.safe_for_flash:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지):\n"
+                + ("\n".join(rep.block_reasons) or "플래싱 안전 조건을 충족하지 못했습니다.")
+            )
+
+        target: UsbSteamVrDevice | None = None
+        if plan.target_device_key:
+            target = next(
+                (d for d in rep.watchman_v3_devices if d.device_key == plan.target_device_key),
+                None,
+            )
+        elif plan.target_serial:
+            matches = [d for d in rep.watchman_v3_devices if d.serial == plan.target_serial]
+            if len(matches) == 1:
+                target = matches[0]
+            elif len(matches) > 1:
+                raise SwapError(
+                    f"[{stage_label}] 안전 인터락 차단: 시리얼 '{plan.target_serial}'과 일치하는 기기가 여러 대입니다."
+                )
+        elif len(rep.watchman_v3_devices) == 1:
+            target = rep.watchman_v3_devices[0]
+        else:
+            raise SwapError(
+                f"[{stage_label}] 안전 인터락 차단: 다중 Watchman v3 기기({len(rep.watchman_v3_devices)}대)가 "
+                "연결되어 있습니다. 스왑할 대상 기기를 명시적으로 선택해 주세요."
+            )
+
+        if target is None:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                "선택한 대상 기기가 연결 해제되었거나 찾을 수 없습니다."
+            )
+
+        if target.kind == "watchman_v3_app":
+            # Invariant 1: Block normal-device swap whenever ANY 28DE:2301 Bootloader already exists
+            if len(rep.bootloader_devices) > 0:
+                raise SwapError(
+                    f"[{stage_label}] 안전 인터락 차단: 이미 Bootloader(28DE:2301) 상태인 기기가 연결되어 있어 "
+                    "정상 기기 스왑을 차단합니다. 먼저 Bootloader 기기를 분리하거나 복구해 주세요."
+                )
+            if len(rep.app_devices) >= 2 and not is_unique_serial(target.serial):
+                raise SwapError(
+                    f"[{stage_label}] 안전 인터락 차단: 다중 기기 공존 상태에서는 고유 시리얼이 없는 "
+                    "기기를 선별 스왑할 수 없습니다."
+                )
+        elif target.kind == "watchman_v3_bootloader":
+            if len(rep.bootloader_devices) != 1:
+                raise SwapError(
+                    f"[{stage_label}] 안전 인터락 차단: Bootloader(28DE:2301) 기기가 정확히 1대가 아닙니다."
+                )
+        else:
+            raise SwapError(
+                f"[{stage_label}] 안전 인터락 차단: 선택된 기기는 Watchman v3 기기가 아닙니다."
+            )
+        return rep, target
+
+    def _assert_app_target(
+        self,
+        target_device_key: str | None,
+        target_serial: str,
+        stage_label: str,
+    ) -> tuple[InterlockReport, UsbSteamVrDevice]:
+        """Verify target 28DE:2300 is still present with ZERO coexisting 28DE:2301 bootloaders."""
+        rep = self.interlock_fn()
+        self._assert_processes_safe(rep, stage_label)
+        if not rep.safe_for_flash:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지):\n"
+                + ("\n".join(rep.block_reasons) or "안전 인터락이 깨졌습니다.")
+            )
+        if len(rep.bootloader_devices) > 0:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                "이미 Bootloader(28DE:2301) 상태인 기기가 감지되어 정상 기기 작업을 차단합니다."
+            )
+        if find_app_serial_collisions(rep.app_devices):
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                "Watchman v3 기기 시리얼 충돌이 감지되었습니다."
+            )
+
+        target: UsbSteamVrDevice | None = None
+        if target_device_key:
+            target = next((d for d in rep.app_devices if d.device_key == target_device_key), None)
+        if target is None and is_unique_serial(target_serial):
+            matches = [d for d in rep.app_devices if d.serial == target_serial]
+            if len(matches) == 1:
+                target = matches[0]
+        if target is None:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                f"대상 기기(S/N {target_serial})가 정상 앱 모드(28DE:2300)에서 사라졌습니다."
+            )
+        return rep, target
+
+    def _check_bootloader_topology(
+        self,
+        rep: InterlockReport,
+        baseline: RebootTopologyBaseline,
+        stage_label: str,
+    ) -> tuple[bool, UsbSteamVrDevice | None, str]:
+        """Check Invariants 3 & 4 (single 2301 + unique serial match OR differential topology proof)."""
+        if len(rep.bootloader_devices) == 0:
+            return False, None, f"[{stage_label}] Bootloader(28DE:2301) 기기가 감지되지 않았습니다."
+        if len(rep.bootloader_devices) >= 2:
+            return (
+                False,
+                None,
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지): "
+                f"Bootloader(28DE:2301) 기기가 {len(rep.bootloader_devices)}대 동시에 감지되었습니다!",
+            )
+
+        bl = rep.bootloader_devices[0]
+        current_app_keys = frozenset(d.device_key for d in rep.app_devices)
+
+        if baseline.started_from_bootloader:
+            if is_unique_serial(baseline.target_serial) and is_unique_serial(bl.serial):
+                if bl.serial != baseline.target_serial:
+                    return (
+                        False,
+                        None,
+                        f"[{stage_label}] TOCTOU 차단: Bootloader 시리얼 불일치 "
+                        f"(expected={baseline.target_serial}, actual={bl.serial})",
+                    )
+            if current_app_keys != baseline.other_app_keys:
+                return (
+                    False,
+                    None,
+                    f"[{stage_label}] TOCTOU 차단: Bootloader 복구 직전 공존 28DE:2300 토폴로지가 변경되었습니다.",
+                )
+            return True, bl, ""
+
+        # Transitioned from normal 28DE:2300 -> 28DE:2301
+        if is_unique_serial(bl.serial):
+            if bl.serial != baseline.target_serial:
+                return (
+                    False,
+                    None,
+                    f"[{stage_label}] 안전 차단 (TOCTOU 방지): Bootloader(28DE:2301) 시리얼이 "
+                    f"대상 기기와 불일치합니다 (expected={baseline.target_serial}, actual={bl.serial})!",
+                )
+            if not baseline.other_app_keys.issubset(current_app_keys):
+                return (
+                    False,
+                    None,
+                    f"[{stage_label}] 안전 차단 (TOCTOU 방지): 비대상 Watchman v3 기기가 "
+                    "사라져 토폴로지 무결성이 깨졌습니다.",
+                )
+            return True, bl, ""
+
+        # Non-unique placeholder bootloader serial (e.g. "LHR BL"):
+        # Require strict Differential Topology Proof:
+        #   (a) after_2301 == 1 (verified above)
+        #   (b) target 28DE:2300 disappeared
+        #   (c) every non-target 28DE:2300 in Others_before remained intact (and no unexpected 2300 appeared)
+        if baseline.target_device_key and baseline.target_device_key in current_app_keys:
+            return (
+                False,
+                None,
+                f"[{stage_label}] 차분 토폴로지 증명 실패 (TOCTOU 차단): "
+                "대상 기기(28DE:2300)가 아직 남아 있어 28DE:2301이 대상 기기임을 증명할 수 없습니다.",
+            )
+        if current_app_keys != baseline.other_app_keys:
+            return (
+                False,
+                None,
+                f"[{stage_label}] 차분 토폴로지 증명 실패 (TOCTOU 차단): "
+                "비대상 Watchman v3(28DE:2300) 연결 상태가 변경되어 28DE:2301 대상을 확신할 수 없습니다.",
+            )
+        return True, bl, ""
+
+    def _assert_bootloader_topology(
+        self,
+        baseline: RebootTopologyBaseline,
+        stage_label: str,
+    ) -> tuple[InterlockReport, UsbSteamVrDevice]:
+        rep = self.interlock_fn()
+        self._assert_processes_safe(rep, stage_label)
+        if not rep.safe_for_flash:
+            raise SwapError(
+                f"[{stage_label}] 실행 직전 안전 인터락 차단 (TOCTOU 방지):\n"
+                + ("\n".join(rep.block_reasons) or "안전 인터락이 깨졌습니다.")
+            )
+        ok, bl, reason = self._check_bootloader_topology(rep, baseline, stage_label)
+        if not ok or bl is None:
+            raise SwapError(reason)
+        return rep, bl
+
+    def _run_lwu_exec(
         self,
         args: list[str],
         log: LogCallback,
-        expected_modes: set[str],
-        stage_label: str,
+        *,
+        lwu_progress_cb: LwuProgressCallback | None = None,
     ) -> str:
-        if self.steamvr.lwu_exe is None:
-            raise SwapError("lighthouse_watchman_update 실행 파일을 찾을 수 없습니다.")
-        # Zero-TOCTOU gate right before launching lighthouse_watchman_update
-        self._assert_interlock(expected_modes, stage_label)
+        assert self.steamvr.lwu_exe is not None
         cmd = [str(self.steamvr.lwu_exe), *args]
         log(f"$ {' '.join(cmd)}")
-        rc, output = self.lwu_runner(cmd, self._lwu_env())
-        if output:
-            for line in output.splitlines():
-                log(f"  {line}")
+
+        def _handle_line(line: str) -> None:
+            log(f"  {line}")
+            if lwu_progress_cb is not None:
+                pct = parse_lwu_progress_percent(line)
+                if pct is not None:
+                    lwu_progress_cb(pct, line)
+
+        if self.lwu_runner is None:
+            rc, output = _default_lwu_runner_streaming(
+                cmd,
+                self._lwu_env(),
+                cwd=self.steamvr.lwu_exe.parent,
+                on_line=_handle_line,
+            )
+        else:
+            rc, output = self.lwu_runner(cmd, self._lwu_env())
+            if output:
+                for line in output.splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        _handle_line(cleaned)
         if rc != 0:
             raise SwapError(
                 f"lighthouse_watchman_update 오류 (exit={rc}):\n{output or '(출력 없음)'}"
             )
         return output
 
-    def _wait_for_mode(
+    def _run_lwu_bootloader(
         self,
-        expected_modes: set[str],
-        timeout_s: float,
+        args: list[str],
         log: LogCallback,
+        baseline: RebootTopologyBaseline,
+        stage_label: str,
+        *,
+        lwu_progress_cb: LwuProgressCallback | None = None,
+    ) -> str:
+        if self.steamvr.lwu_exe is None:
+            raise SwapError("lighthouse_watchman_update 실행 파일을 찾을 수 없습니다.")
+        # Zero-TOCTOU gate enforcing Invariants 3 & 4 immediately before `-mw3 --via-bootloader`
+        self._assert_bootloader_topology(baseline, stage_label)
+        return self._run_lwu_exec(args, log, lwu_progress_cb=lwu_progress_cb)
+
+    def _run_lwu_solo_bw3(
+        self,
+        target_device_key: str,
+        target_serial: str,
+        log: LogCallback,
+        *,
+        lwu_progress_cb: LwuProgressCallback | None = None,
+    ) -> str:
+        if self.steamvr.lwu_exe is None:
+            raise SwapError("lighthouse_watchman_update 실행 파일을 찾을 수 없습니다.")
+        rep, _target = self._assert_app_target(
+            target_device_key,
+            target_serial,
+            "Bootloader 전환 (-bw3)",
+        )
+        # Invariant 2: NEVER execute serial-less `-bw3` when any other 28DE:2300 is attached!
+        if len(rep.app_devices) != 1 or len(rep.bootloader_devices) != 0:
+            raise SwapError(
+                "[Bootloader 전환 (-bw3)] 안전 차단 (TOCTOU 방지): "
+                "다른 Watchman v3 기기가 연결되어 있어 시리얼 없는 `-bw3` 실행을 차단합니다."
+            )
+        return self._run_lwu_exec(["-bw3"], log, lwu_progress_cb=lwu_progress_cb)
+
+    def _wait_for_bootloader_topology(
+        self,
+        baseline: RebootTopologyBaseline,
+        timeout_s: float,
         label: str,
-    ) -> InterlockReport:
-        deadline = time.monotonic() + timeout_s
-        last_report: InterlockReport | None = None
-        while time.monotonic() <= deadline:
+    ) -> tuple[InterlockReport, UsbSteamVrDevice]:
+        deadline = self.clock_fn() + timeout_s
+        last_reason = "시간 초과"
+        while self.clock_fn() <= deadline:
             rep = self.interlock_fn()
-            last_report = rep
-            if rep.steamvr_running:
-                raise SwapError("작업 도중 SteamVR/VR 프로세스가 감지되었습니다! 즉시 중단합니다.")
-            if len(rep.devices) > 1:
+            self._assert_processes_safe(rep, label)
+            if len(rep.bootloader_devices) >= 2:
                 raise SwapError(
-                    "작업 도중 다른 SteamVR USB 장치가 추가 연결되었습니다! 안전을 위해 중단합니다."
+                    f"[{label}] 작업 도중 Bootloader(28DE:2301) 기기가 2대 이상 감지되었습니다! 즉시 중단합니다."
                 )
-            if rep.safe_for_flash and rep.safe_mode in expected_modes:
-                if (
-                    rep.safe_mode == "ready_app"
-                    and rep.target_device is not None
-                    and not rep.target_device.has_control_interface
-                ):
-                    # On Windows composite USB devices (e.g. Index Controller / Tracker 3.0),
-                    # mi_01/mi_02 can finish PnP binding before mi_00 (the HID control interface
-                    # that handles Feature Report 0x05). Keep waiting until mi_00 appears.
+            ok, bl, reason = self._check_bootloader_topology(rep, baseline, label)
+            if ok and bl is not None:
+                return rep, bl
+            if reason:
+                last_reason = reason
+            # Fail fast if a non-target 2300 vanished while 2301 appeared (diff topology broken)
+            if len(rep.bootloader_devices) == 1 and "불일치" in reason:
+                raise SwapError(reason)
+            if len(rep.bootloader_devices) == 1 and "비대상 Watchman v3" in reason:
+                raise SwapError(reason)
+            self.sleep_fn(0.35)
+        raise SwapError(f"{label} 대기 시간 초과 ({timeout_s:.0f}s): {last_reason}")
+
+    def _wait_for_target_after_flash(
+        self,
+        baseline: RebootTopologyBaseline,
+        *,
+        expect_app_only: bool,
+        timeout_s: float,
+        label: str,
+    ) -> tuple[str, InterlockReport, UsbSteamVrDevice]:
+        """Wait for the exact target device to reboot into 28DE:2300 (or detect 2301 bounce).
+
+        Invariant 5: Never mistakes a coexisting non-target 28DE:2300 for the freshly rebooted target.
+        """
+        deadline = self.clock_fn() + timeout_s
+        last_detail = "대상 기기 재연결 대기 중"
+        use_unique_serial = is_unique_serial(baseline.target_serial)
+
+        while self.clock_fn() <= deadline:
+            rep = self.interlock_fn()
+            self._assert_processes_safe(rep, label)
+            if len(rep.bootloader_devices) >= 2:
+                raise SwapError(
+                    f"[{label}] 작업 도중 Bootloader(28DE:2301) 기기가 2대 이상 감지되었습니다! 즉시 중단합니다."
+                )
+            if find_app_serial_collisions(rep.app_devices):
+                raise SwapError(
+                    f"[{label}] 작업 도중 Watchman v3 기기 시리얼 충돌이 감지되었습니다! 즉시 중단합니다."
+                )
+
+            matched_app: UsbSteamVrDevice | None = None
+            if use_unique_serial:
+                matches = [d for d in rep.app_devices if d.serial == baseline.target_serial]
+                if len(matches) > 1:
+                    raise SwapError(
+                        f"[{label}] 시리얼 '{baseline.target_serial}' 중복 감지로 안전 중단합니다."
+                    )
+                if len(matches) == 1:
+                    matched_app = matches[0]
+            else:
+                # Bootloader recovery from placeholder serial ("LHR BL"):
+                # Target MUST be the sole newly-appeared 28DE:2300 while all Others_before stay intact!
+                current_app_keys = frozenset(d.device_key for d in rep.app_devices)
+                if not baseline.other_app_keys.issubset(current_app_keys):
+                    raise SwapError(
+                        f"[{label}] 복구 도중 기존 공존 28DE:2300 기기가 분리되어 "
+                        "복구 대상을 확정할 수 없습니다 (Fail-Closed 중단)."
+                    )
+                new_apps = [d for d in rep.app_devices if d.device_key not in baseline.other_app_keys]
+                if len(new_apps) > 1:
+                    raise SwapError(
+                        f"[{label}] 복구 도중 새 28DE:2300 기기가 {len(new_apps)}대 동시에 나타나 "
+                        "대상을 확정할 수 없습니다 (Fail-Closed 중단)."
+                    )
+                if len(new_apps) == 1 and len(rep.bootloader_devices) == 0:
+                    matched_app = new_apps[0]
+
+            if matched_app is not None:
+                if not matched_app.has_control_interface:
+                    # Wait for Windows composite HID mi_00 control interface to bind
+                    last_detail = "Windows HID 제어 인터페이스(mi_00) 바인딩 대기 중"
                     self.sleep_fn(0.35)
                     continue
-                return rep
+                return "ready_app", rep, matched_app
+
+            if not expect_app_only and len(rep.bootloader_devices) == 1:
+                ok_bl, bl, bl_reason = self._check_bootloader_topology(rep, baseline, label)
+                if ok_bl and bl is not None:
+                    return "ready_bootloader", rep, bl
+                if bl_reason:
+                    last_detail = bl_reason
+
             self.sleep_fn(0.35)
-        detail = (
-            ", ".join(last_report.block_reasons)
-            if (last_report and last_report.block_reasons)
-            else "시간 초과"
-        )
-        raise SwapError(f"{label} 대기 시간 초과 ({timeout_s:.0f}s): {detail}")
+        raise SwapError(f"{label} 대기 시간 초과 ({timeout_s:.0f}s): {last_detail}")
 
     def validate_plan_files(self, plan: SwapPlan) -> tuple[BoardProfile, FirmwareInfo, FirmwareInfo]:
         """Strictly validate target `.fw` images against board profile, SAMG55 arch & swap mode."""
@@ -299,31 +731,170 @@ class SwapEngine:
 
         return profile, ice_info, app_info
 
+    def _control_hid_paths(
+        self,
+        dev: UsbSteamVrDevice,
+        *,
+        preferred_path: str | None = None,
+    ) -> list[str]:
+        paths: list[str] = []
+        if preferred_path:
+            paths.append(preferred_path)
+        if dev.primary_path and dev.primary_path not in paths:
+            paths.append(dev.primary_path)
+        for iface, p in dev.interface_paths:
+            if iface in (0, -1) and p not in paths:
+                paths.append(p)
+        return paths
+
+    def _call_client_restart(self, cli: WatchmanClient, report_size: int | None) -> bool:
+        """Invoke `cli.restart(bootloader=True)` passing `report_size` only if supported."""
+        if report_size is None:
+            cli.restart(bootloader=True)
+            return True
+        try:
+            sig = inspect.signature(cli.restart)
+        except (TypeError, ValueError):
+            return False
+        if "report_size" not in sig.parameters:
+            return False
+        cli.restart(bootloader=True, report_size=report_size)
+        return True
+
+    def _probe_early_bootloader_after_0x16_error(
+        self,
+        baseline: RebootTopologyBaseline,
+    ) -> tuple[str, InterlockReport | None]:
+        """Briefly poll after a SET 0x16 error to see if the target already rebooted into 2301."""
+        max_polls = max(1, int(round(BOOTLOADER_REBOOT_PROBE_S / BOOTLOADER_REBOOT_POLL_S)))
+        deadline = self.clock_fn() + BOOTLOADER_REBOOT_PROBE_S
+        last_rep: InterlockReport | None = None
+        for idx in range(max_polls):
+            rep = self.interlock_fn()
+            last_rep = rep
+            self._assert_processes_safe(rep, "Bootloader 조기 감지")
+            if len(rep.bootloader_devices) >= 2:
+                raise SwapError(
+                    "[Bootloader 조기 감지] Bootloader(28DE:2301) 기기가 2대 이상 감지되어 중단합니다."
+                )
+            ok_bl, _bl, _reason = self._check_bootloader_topology(rep, baseline, "Bootloader 조기 감지")
+            if ok_bl:
+                return "bootloader", rep
+            current_app_keys = frozenset(d.device_key for d in rep.app_devices)
+            if baseline.target_device_key and baseline.target_device_key not in current_app_keys:
+                return "rebooting", rep
+            if idx + 1 >= max_polls or self.clock_fn() >= deadline:
+                break
+            self.sleep_fn(BOOTLOADER_REBOOT_POLL_S)
+        return "still_app", last_rep
+
     def _enter_bootloader(
         self,
-        report: InterlockReport,
+        target_dev: UsbSteamVrDevice,
+        current_rep: InterlockReport,
         log: LogCallback,
         *,
         preferred_path: str | None = None,
-    ) -> InterlockReport:
-        if report.safe_mode == "ready_bootloader":
-            verified = self._assert_interlock({"ready_bootloader"}, "Bootloader 상태 확인")
+        lwu_progress_cb: LwuProgressCallback | None = None,
+    ) -> tuple[InterlockReport, RebootTopologyBaseline]:
+        if target_dev.kind == "watchman_v3_bootloader":
+            baseline = RebootTopologyBaseline(
+                target_device_key=None,
+                target_serial=target_dev.serial,
+                other_app_keys=frozenset(d.device_key for d in current_rep.app_devices),
+                started_from_bootloader=True,
+            )
+            verified_rep, _bl = self._assert_bootloader_topology(baseline, "Bootloader 상태 확인")
             log("장치가 이미 Bootloader 모드(28DE:2301)입니다.")
-            return verified
-        verified = self._assert_interlock({"ready_app"}, "Bootloader 진입 요청")
-        assert verified.target_device is not None
-        target_path = preferred_path or verified.target_device.primary_path
-        log("부트로더 진입 요청 중 (HID R_COMMAND=2)...")
-        try:
-            with self.client_factory(target_path, verified.target_device.serial) as cli:
-                cli.restart(bootloader=True)
-        except (WatchmanHidError, OSError) as exc:
-            log(f"HID 부트로더 요청 실패({exc}), `lighthouse_watchman_update -bw3`로 대체 시도...")
-            self._run_lwu(["-bw3"], log, {"ready_app"}, "Bootloader 전환 (-bw3)")
+            return verified_rep, baseline
 
-        bl_rep = self._wait_for_mode({"ready_bootloader"}, timeout_s=15.0, log=log, label="Bootloader 진입")
-        log("Bootloader 모드(28DE:2301) 진입 확인 완료.")
-        return bl_rep
+        verified_rep, verified_target = self._assert_app_target(
+            target_dev.device_key,
+            target_dev.serial,
+            "Bootloader 진입 요청",
+        )
+        baseline = RebootTopologyBaseline(
+            target_device_key=verified_target.device_key,
+            target_serial=verified_target.serial,
+            other_app_keys=frozenset(
+                d.device_key for d in verified_rep.app_devices if d.device_key != verified_target.device_key
+            ),
+            started_from_bootloader=False,
+        )
+        candidates = self._control_hid_paths(verified_target, preferred_path=preferred_path)
+        sizes: tuple[int | None, ...] = (None, 64) if self._is_windows else (None,)
+
+        log(f"부트로더 진입 요청 중 (대상 S/N {verified_target.serial}, HID R_COMMAND=2)...")
+        early_bl_rep: InterlockReport | None = None
+        reboot_triggered = False
+        last_exc: Exception | None = None
+
+        for cand_path in candidates:
+            for sz in sizes:
+                try:
+                    with self.client_factory(cand_path, verified_target.serial) as cli:
+                        invoked = self._call_client_restart(cli, sz)
+                    if not invoked:
+                        continue
+                    reboot_triggered = True
+                    break
+                except (WatchmanHidError, OSError) as exc:
+                    last_exc = exc
+                    sz_label = f"{sz}B" if sz is not None else ("65B" if self._is_windows else "64B")
+                    log(
+                        f"HID SET 0x16 ({sz_label}) 오류 반환({exc}) — "
+                        "장치 리부트 및 Bootloader(28DE:2301) 조기 진입 여부 확인 중..."
+                    )
+                    probe_state, probe_rep = self._probe_early_bootloader_after_0x16_error(baseline)
+                    if probe_state == "bootloader" and probe_rep is not None:
+                        log(
+                            "SET 0x16 직후 Bootloader(28DE:2301) 진입이 확인되었습니다 "
+                            "(정상 리부트 중 USB 단절). `-bw3` 대체를 생략합니다."
+                        )
+                        early_bl_rep = probe_rep
+                        reboot_triggered = True
+                        break
+                    if probe_state == "rebooting":
+                        log(
+                            "SET 0x16 직후 대상 기기가 리부트 중입니다 — "
+                            "Bootloader(28DE:2301) 출현 대기로 진행합니다."
+                        )
+                        reboot_triggered = True
+                        break
+            if reboot_triggered:
+                break
+
+        if not reboot_triggered:
+            # Invariant 2: NEVER run serial-less `-bw3` while other 28DE:2300 devices are connected!
+            if baseline.other_app_keys:
+                raise SwapError(
+                    f"HID 부트로더 진입(0x16)에 실패했습니다 ({last_exc}).\n"
+                    f"다른 Watchman v3 기기({len(baseline.other_app_keys)}대)가 함께 연결되어 있어 "
+                    "오플래싱 방지를 위해 시리얼 없는 `-bw3` 대체를 차단했습니다.\n"
+                    "다른 VR 트래커/컨트롤러/유선 HMD를 잠시 분리한 뒤 다시 시도해 주세요."
+                )
+            log(f"HID 부트로더 요청 실패({last_exc}), `lighthouse_watchman_update -bw3`로 대체 시도...")
+            self._run_lwu_solo_bw3(
+                verified_target.device_key,
+                verified_target.serial,
+                log,
+                lwu_progress_cb=lwu_progress_cb,
+            )
+
+        if early_bl_rep is not None:
+            bl_rep = early_bl_rep
+        else:
+            bl_rep, _bl = self._wait_for_bootloader_topology(
+                baseline,
+                timeout_s=15.0,
+                label="Bootloader 진입",
+            )
+        log(
+            f"Bootloader 모드(28DE:2301) 진입 확인 완료 — "
+            f"Windows PnP 드라이버 안정화 대기 ({BOOTLOADER_PNP_SETTLE_S:.1f}s)..."
+        )
+        self.sleep_fn(BOOTLOADER_PNP_SETTLE_S)
+        return bl_rep, baseline
 
     def _backup_calibration_fail_closed(
         self,
@@ -334,6 +905,12 @@ class SwapEngine:
         """Atomically back up `stored_conf` before flashing. Fails CLOSED if no backup is available."""
         try:
             comp, text = cli.read_stored_config()
+            meta = parse_stored_config_metadata(text)
+            if (meta.device_class or "").strip().lower() == "hmd":
+                raise SwapError(
+                    "안전 차단: 캘리브레이션(stored_conf)의 device_class가 'hmd'로 확인되었습니다! "
+                    "유선 HMD 오플래싱 방지를 위해 작업을 즉시 중단합니다."
+                )
             sha = hashlib.sha256(comp).hexdigest()
             ts_tag = time.strftime("%Y%m%d-%H%M%S")
             self.paths.backups_dir.mkdir(parents=True, exist_ok=True)
@@ -345,6 +922,8 @@ class SwapEngine:
             self.store.record_device_backup(serial, j_path, backup_sha256=sha)
             log(f"캘리브레이션 원자적 백업 완료 ({len(comp)}B zlib, SHA256={sha[:12]}...) → {j_path.name}")
             return j_path, sha
+        except SwapError:
+            raise
         except (WatchmanHidError, OSError, ValueError) as exc:
             # Only allow continuing if a previously verified backup for THIS exact unique serial exists!
             if is_unique_serial(serial):
@@ -360,9 +939,7 @@ class SwapEngine:
                 "기기의 고유 캘리브레이션 보호를 위해 백업 없이는 플래싱을 진행하지 않습니다."
             ) from exc
 
-    def _candidate_hid_paths(self, rep: InterlockReport, *, include_non_zero: bool) -> list[str]:
-        assert rep.target_device is not None
-        dev = rep.target_device
+    def _candidate_hid_paths(self, dev: UsbSteamVrDevice, *, include_non_zero: bool) -> list[str]:
         paths: list[str] = []
         if dev.primary_path:
             paths.append(dev.primary_path)
@@ -378,6 +955,8 @@ class SwapEngine:
     def _inspect_live_device_with_retry(
         self,
         initial_rep: InterlockReport,
+        initial_dev: UsbSteamVrDevice,
+        baseline: RebootTopologyBaseline,
         serial_hint: str,
         stage_label: str,
         log: LogCallback,
@@ -387,34 +966,28 @@ class SwapEngine:
         retry_delay_s: float = 0.75,
         also_read_conf: bool = False,
         abort_on_bootloader: bool = False,
-    ) -> tuple[InterlockReport, DeviceSnapshot, str, tuple[bytes, str] | None, str | None]:
-        """Inspect a freshly rebooted Watchman v3 device with handle-reopen & USB re-enumeration.
-
-        Right after `lighthouse_watchman_update` reboots a device (2301 -> 2300) on Windows,
-        the USB HID control pipe / FPGA init can take a few seconds to settle or invalidate an
-        early handle. Closing, re-enumerating USB, and reopening recovers cleanly instead of
-        failing with `HID GET 0x05 응답 없음: read error`.
-        """
+    ) -> tuple[InterlockReport, UsbSteamVrDevice, DeviceSnapshot, str, tuple[bytes, str] | None, str | None]:
+        """Inspect a freshly rebooted Watchman v3 device with handle-reopen & USB re-enumeration."""
         if settle_before_s > 0:
             self.sleep_fn(settle_before_s)
 
         rep = initial_rep
+        dev = initial_dev
         last_err: Exception | None = None
-        wait_modes = {"ready_app", "ready_bootloader"} if abort_on_bootloader else {"ready_app"}
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
-                rep = self._wait_for_mode(
-                    wait_modes,
+                mode, rep, dev = self._wait_for_target_after_flash(
+                    baseline,
+                    expect_app_only=(not abort_on_bootloader),
                     timeout_s=10.0,
-                    log=log,
                     label=f"{stage_label} USB 재확인",
                 )
-                if abort_on_bootloader and rep.safe_mode == "ready_bootloader":
+                if abort_on_bootloader and mode == "ready_bootloader":
                     raise SwapError(
                         f"[{stage_label}] 장치가 정상 부팅을 유지하지 못하고 Bootloader(28DE:2301)로 복귀했습니다! "
                         "하드웨어 보호를 위해 다음 단계를 중단합니다."
                     )
-            candidates = self._candidate_hid_paths(rep, include_non_zero=(attempt >= 3))
+            candidates = self._candidate_hid_paths(dev, include_non_zero=(attempt >= 3))
             for cand_path in candidates:
                 try:
                     with self.client_factory(cand_path, serial_hint) as cli:
@@ -426,16 +999,12 @@ class SwapEngine:
                                 conf_pair = cli.read_stored_config()
                             except WatchmanHidError as exc:
                                 conf_err = str(exc)
-                    return rep, snap, cand_path, conf_pair, conf_err
+                    return rep, dev, snap, cand_path, conf_pair, conf_err
                 except (WatchmanHidError, OSError) as exc:
                     last_err = exc
 
             if attempt < max_attempts:
-                ifaces = (
-                    ",".join(str(i) for i, _ in rep.target_device.interface_paths)
-                    if rep.target_device
-                    else "?"
-                )
+                ifaces = ",".join(str(i) for i, _ in dev.interface_paths)
                 log(
                     f"[{stage_label}] 부팅 직후 USB HID 응답 대기 중 ({last_err}, ifaces=[{ifaces}]) "
                     f"— 핸들 재오픈 재시도 ({attempt}/{max_attempts - 1})..."
@@ -449,15 +1018,19 @@ class SwapEngine:
     def _verify_live_hwid(
         self,
         rep: InterlockReport,
+        dev: UsbSteamVrDevice,
+        baseline: RebootTopologyBaseline,
         expected_profile: BoardProfile,
         serial_hint: str,
         stage_label: str,
         log: LogCallback,
         *,
         abort_on_bootloader: bool = False,
-    ) -> tuple[InterlockReport, DeviceSnapshot, str]:
-        fresh_rep, snap, working_path, _conf, _conf_err = self._inspect_live_device_with_retry(
+    ) -> tuple[InterlockReport, UsbSteamVrDevice, DeviceSnapshot, str]:
+        fresh_rep, fresh_dev, snap, working_path, _conf, _conf_err = self._inspect_live_device_with_retry(
             rep,
+            dev,
+            baseline,
             serial_hint,
             stage_label,
             log,
@@ -466,6 +1039,10 @@ class SwapEngine:
             retry_delay_s=0.75,
             abort_on_bootloader=abort_on_bootloader,
         )
+        if snap.is_hmd:
+            raise SwapError(
+                f"[{stage_label}] 안전 차단: 기기가 HMD(device_class=hmd)로 확인되어 즉시 중단합니다!"
+            )
         if snap.identity.profile is None or snap.identity.profile.board_type != expected_profile.board_type:
             raise SwapError(
                 f"[{stage_label}] 하드웨어 HWID 불일치! "
@@ -474,15 +1051,16 @@ class SwapEngine:
             )
         if is_unique_serial(snap.serial):
             self.store.record_device_identity(snap.serial, expected_profile.board_type, snap.identity.hwid)
-        return fresh_rep, snap, working_path
+        return fresh_rep, fresh_dev, snap, working_path
 
     def execute_swap(
         self,
         plan: SwapPlan,
         log: LogCallback,
         step_cb: StepCallback | None = None,
+        lwu_progress_cb: LwuProgressCallback | None = None,
     ) -> SwapResult:
-        """Run the complete fail-closed swap flow with optimal stage order & post-flash checks."""
+        """Run the complete fail-closed selective swap flow with optimal stage order & verification."""
         total_steps = 6
 
         def emit(step: int, title: str) -> None:
@@ -493,15 +1071,15 @@ class SwapEngine:
         # 1) Pre-flight safety & image verification
         emit(1, "사전 안전 인터락 및 펌웨어 파일 무결성 검증")
         profile, ice_info, app_info = self.validate_plan_files(plan)
-        rep = self._assert_interlock({"ready_app", "ready_bootloader"}, "사전 점검")
-        assert rep.target_device is not None
+        rep, target_dev = self._resolve_initial_target(plan, "사전 점검")
 
-        serial = rep.target_device.serial
+        serial = target_dev.serial
         backup_path: Path | None = None
         backup_sha256: str = ""
         pre_radio: RadioFirmwareStatus | None = None
+        initial_preferred_path = plan.target_hid_path or target_dev.primary_path
 
-        if rep.safe_mode == "ready_bootloader":
+        if target_dev.kind == "watchman_v3_bootloader":
             if not plan.allow_bootloader_entry:
                 raise SwapError(
                     "장치가 이미 Bootloader 모드(28DE:2301)입니다. 복구 플래싱 옵션을 명시적으로 확인해 주세요."
@@ -528,9 +1106,14 @@ class SwapEngine:
                 if backup_path:
                     log(f"기존 캘리브레이션 백업 확인됨: {backup_path.name}")
         else:
-            with self.client_factory(rep.target_device.primary_path, serial) as cli:
+            with self.client_factory(initial_preferred_path, serial) as cli:
                 pre_snap = cli.inspect_device()
                 serial = pre_snap.serial
+                if pre_snap.is_hmd:
+                    raise SwapError(
+                        f"안전 차단: 선택한 기기('{pre_snap.friendly_name}')는 유선 VR 헤드셋(HMD)으로 "
+                        "보호 잠금 대상입니다. HMD에는 펌웨어 스왑을 실행할 수 없습니다."
+                    )
                 if pre_snap.identity.profile is None or pre_snap.identity.profile.board_type != profile.board_type:
                     raise SwapError(
                         f"보드 불일치! 연결된 기기는 '{pre_snap.identity.label}' 이지만 "
@@ -549,14 +1132,18 @@ class SwapEngine:
                 backup_path, backup_sha256 = self._backup_calibration_fail_closed(cli, serial, log)
 
         # 3 & 4) Direction-optimal two-stage flashing
+        final_baseline: RebootTopologyBaseline
         if plan.target_mode == "borealis":
             # STAGE A: Flash Borealis APPLICATION FIRST!
-            # Borealis checks BOARD_ACCEPTS(identity_hwid()) BEFORE driving any pin/PMIC/FPGA.
-            # If the user selected the wrong board in bootloader recovery, the device bounces
-            # cleanly back to bootloader (28DE:2301) and we ABORT before touching iCE40 FPGA!
             emit(3, f"Borealis Application 선행 플래싱 및 HWID 부팅 검증 ({plan.app_fw_path.name})")
-            self._enter_bootloader(rep, log)
-            self._run_lwu(
+            _bl_rep_a, baseline_a = self._enter_bootloader(
+                target_dev,
+                rep,
+                log,
+                preferred_path=initial_preferred_path,
+                lwu_progress_cb=lwu_progress_cb,
+            )
+            self._run_lwu_bootloader(
                 [
                     "-mw3",
                     "--via-bootloader",
@@ -565,28 +1152,31 @@ class SwapEngine:
                     str(plan.app_fw_path),
                 ],
                 log,
-                expected_modes={"ready_bootloader"},
-                stage_label="Borealis Application 플래싱",
+                baseline_a,
+                "Borealis Application 플래싱",
+                lwu_progress_cb=lwu_progress_cb,
             )
             log("Borealis Application 플래싱 완료. 정상 부팅 및 HWID 일치 확인 대기 중...")
             self.sleep_fn(2.0)
-            after_app = self._wait_for_mode(
-                {"ready_app", "ready_bootloader"},
+            after_mode, after_app_rep, after_app_dev = self._wait_for_target_after_flash(
+                baseline_a,
+                expect_app_only=False,
                 timeout_s=25.0,
-                log=log,
                 label="Borealis Application 부팅 확인",
             )
-            if after_app.safe_mode != "ready_app":
+            if after_mode != "ready_app":
                 raise SwapError(
                     "안전 차단: Borealis Application 플래싱 후 장치가 정상 부팅하지 않고 Bootloader(28DE:2301)로 복귀했습니다!\n"
                     "이는 선택한 보드 타겟과 실제 기기의 HWID가 불일치하여 Borealis의 BOARD_ACCEPTS()가 "
                     "핀·FPGA 구동 전 장치를 안전하게 보호했을 가능성이 높습니다.\n"
                     "잘못된 FPGA(CB132/BG121)가 구워지지 않도록 iCE40 단계를 중단했습니다. 올바른 기종을 선택해 다시 시도하세요."
                 )
-            after_app, mid_snap, working_path = self._verify_live_hwid(
-                after_app,
+            after_app_rep, after_app_dev, mid_snap, working_path = self._verify_live_hwid(
+                after_app_rep,
+                after_app_dev,
+                baseline_a,
                 profile,
-                serial,
+                after_app_dev.serial if is_unique_serial(after_app_dev.serial) else serial,
                 "Borealis 선행 부팅 HWID 검증",
                 log,
                 abort_on_bootloader=True,
@@ -614,8 +1204,14 @@ class SwapEngine:
 
             # STAGE B: Flash Aurora iCE40 FPGA ONLY AFTER hardware HWID is confirmed!
             emit(4, f"Aurora iCE40 FPGA 플래싱 ({plan.ice40_fw_path.name})")
-            self._enter_bootloader(after_app, log, preferred_path=working_path)
-            self._run_lwu(
+            _bl_rep_b, final_baseline = self._enter_bootloader(
+                after_app_dev,
+                after_app_rep,
+                log,
+                preferred_path=working_path,
+                lwu_progress_cb=lwu_progress_cb,
+            )
+            self._run_lwu_bootloader(
                 [
                     "-mw3",
                     "--via-bootloader",
@@ -624,16 +1220,22 @@ class SwapEngine:
                     str(plan.ice40_fw_path),
                 ],
                 log,
-                expected_modes={"ready_bootloader"},
-                stage_label="Aurora iCE40 FPGA 플래싱",
+                final_baseline,
+                "Aurora iCE40 FPGA 플래싱",
+                lwu_progress_cb=lwu_progress_cb,
             )
         else:
             # ROLLBACK TO STOCK:
-            # STAGE A: Flash Stock iCE40 FPGA FIRST (while Borealis is still on flash; Borealis
-            # cleanly boots with Stock FPGA, avoiding ever booting Stock App on Aurora FPGA).
+            # STAGE A: Flash Stock iCE40 FPGA FIRST
             emit(3, f"순정 iCE40 FPGA 선행 플래싱 ({plan.ice40_fw_path.name})")
-            self._enter_bootloader(rep, log)
-            self._run_lwu(
+            _bl_rep_a, baseline_a = self._enter_bootloader(
+                target_dev,
+                rep,
+                log,
+                preferred_path=initial_preferred_path,
+                lwu_progress_cb=lwu_progress_cb,
+            )
+            self._run_lwu_bootloader(
                 [
                     "-mw3",
                     "--via-bootloader",
@@ -642,28 +1244,41 @@ class SwapEngine:
                     str(plan.ice40_fw_path),
                 ],
                 log,
-                expected_modes={"ready_bootloader"},
-                stage_label="순정 iCE40 FPGA 플래싱",
+                baseline_a,
+                "순정 iCE40 FPGA 플래싱",
+                lwu_progress_cb=lwu_progress_cb,
             )
             log("순정 iCE40 플래싱 완료. 장치 재부팅 대기 중...")
             self.sleep_fn(1.5)
-            after_ice = self._wait_for_mode(
-                {"ready_app", "ready_bootloader"},
+            after_ice_mode, after_ice_rep, after_ice_dev = self._wait_for_target_after_flash(
+                baseline_a,
+                expect_app_only=False,
                 timeout_s=20.0,
-                log=log,
                 label="순정 iCE40 플래싱 후 재연결",
             )
             working_ice_path: str | None = None
-            if after_ice.safe_mode == "ready_app":
-                after_ice, mid_snap, working_ice_path = self._verify_live_hwid(
-                    after_ice, profile, serial, "순정 FPGA 적용 후 HWID 검증", log
+            if after_ice_mode == "ready_app":
+                after_ice_rep, after_ice_dev, mid_snap, working_ice_path = self._verify_live_hwid(
+                    after_ice_rep,
+                    after_ice_dev,
+                    baseline_a,
+                    profile,
+                    after_ice_dev.serial if is_unique_serial(after_ice_dev.serial) else serial,
+                    "순정 FPGA 적용 후 HWID 검증",
+                    log,
                 )
                 serial = mid_snap.serial
 
             # STAGE B: Flash Stock Application firmware
             emit(4, f"순정 Application 펌웨어 플래싱 ({plan.app_fw_path.name})")
-            self._enter_bootloader(after_ice, log, preferred_path=working_ice_path)
-            self._run_lwu(
+            _bl_rep_b, final_baseline = self._enter_bootloader(
+                after_ice_dev,
+                after_ice_rep,
+                log,
+                preferred_path=working_ice_path,
+                lwu_progress_cb=lwu_progress_cb,
+            )
+            self._run_lwu_bootloader(
                 [
                     "-mw3",
                     "--via-bootloader",
@@ -672,28 +1287,30 @@ class SwapEngine:
                     str(plan.app_fw_path),
                 ],
                 log,
-                expected_modes={"ready_bootloader"},
-                stage_label="순정 Application 플래싱",
+                final_baseline,
+                "순정 Application 플래싱",
+                lwu_progress_cb=lwu_progress_cb,
             )
 
-        # 5) Wait for final normal app boot
+        # 5) Wait for final normal app boot (matched strictly to our target serial / topology)
         emit(5, "장치 정상 부팅 및 USB 재연결 대기")
         self.sleep_fn(2.0)
-        final_rep = self._wait_for_mode(
-            {"ready_app"},
+        _final_mode, final_rep, final_dev = self._wait_for_target_after_flash(
+            final_baseline,
+            expect_app_only=True,
             timeout_s=25.0,
-            log=log,
             label="최종 정상 부팅",
         )
-        assert final_rep.target_device is not None
         self.sleep_fn(1.0)  # Let FPGA boot & sensors settle
 
         # 6) Post-flash CRC-32, HWID, mode & calibration verification
         emit(6, "플래싱 결과 해시(CRC-32) · 캘리브레이션 · 절전 상태 사후 검증")
         warnings: list[str] = []
-        _final_rep, post_snap, _final_path, conf_pair, conf_err = self._inspect_live_device_with_retry(
+        _final_rep, _final_dev, post_snap, _final_path, conf_pair, conf_err = self._inspect_live_device_with_retry(
             final_rep,
-            serial,
+            final_dev,
+            final_baseline,
+            final_dev.serial if is_unique_serial(final_dev.serial) else serial,
             "최종 사후 검증",
             log,
             settle_before_s=0.0,

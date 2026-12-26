@@ -1,13 +1,12 @@
-"""SteamVR USB HID device scanner and strict single-device fail-closed safety interlock.
+"""SteamVR USB HID device scanner and multi-device fail-closed safety interlock.
 
-Prevents flashing whenever:
-  - SteamVR (`vrmonitor` / `vrserver` / `vrstartup` / competing Watchman tools) is running
-  - Process verification itself fails (FAIL-CLOSED)
-  - Zero SteamVR/Lighthouse devices are attached
-  - More than ONE SteamVR/Lighthouse USB device (HMD, dongle, extra tracker/controller)
-    is attached, preventing Issue #8 style accidental overwrites by `lighthouse_watchman_update -bw3/-mw3`.
-  - Two physical devices share a placeholder serial or duplicate interface numbers
-    (refuses to collapse them into one device — FAIL-CLOSED).
+Allows non-Watchman v3 VR peripherals (wireless dongles, Doorman dongles, non-2300 HMDs)
+and multiple Watchman v3 devices to stay connected while enforcing strict fail-closed guards:
+  - Competing VR / Watchman processes (`vrmonitor`, `vrserver`, `openhouse-*`, `monado`, etc.)
+    and process-check failures ALWAYS block flashing.
+  - Two or more simultaneous `28DE:2301` Bootloader devices ALWAYS block flashing globally.
+  - Targeting a normal `28DE:2300` device is blocked whenever ANY `28DE:2301` Bootloader exists.
+  - Collided serials across distinct physical `28DE:2300` units block flashing (fail-closed).
 """
 
 from __future__ import annotations
@@ -27,6 +26,8 @@ BIGSCREEN_VID = 0x35BD
 PIMAX_VID = 0x34A4
 VARJO_VID = 0x3082
 TUNDRA_VID = 0x28DE  # Tundra trackers enumerate under Valve VID 0x28DE
+DOORMAN_VID = 0x6767
+DOORMAN_DONGLE_PID = 0x0727
 
 STEAMVR_VIDS: frozenset[int] = frozenset({VALVE_VID, HTC_VID, BIGSCREEN_VID, PIMAX_VID, VARJO_VID})
 
@@ -64,6 +65,9 @@ STEAMVR_WINDOWS_PROCESSES: tuple[str, ...] = (
     "vrcompositor.exe",
     "vrstartup.exe",
     "vrdashboard.exe",
+    "vrservice.exe",
+    "vrwebhelper.exe",
+    "monado-service.exe",
     "lighthouse_console.exe",
     "lighthouse_watchman_update.exe",
     "viveconsole.exe",
@@ -74,6 +78,8 @@ STEAMVR_WINDOWS_PROCESSES: tuple[str, ...] = (
     "openhouse-updater.exe",
     "openhouse-overlay.exe",
     "openhouse-viewer.exe",
+    "openhouse-check.exe",
+    "update-checker.exe",
     "doorman-dongle-manager.exe",
     "eoztoolbox.exe",
 )
@@ -83,12 +89,17 @@ STEAMVR_LINUX_PROCESSES: tuple[str, ...] = (
     "vrserver",
     "vrcompositor",
     "vrstartup",
+    "vrwebhelper",
+    "monado-service",
+    "wivrn-server",
     "lighthouse_console",
     "lighthouse_watchman_update",
     "openhouse-installer",
     "openhouse-updater",
     "openhouse-overlay",
     "openhouse-viewer",
+    "openhouse-check",
+    "update-checker",
     "doorman-dongle-manager",
 )
 
@@ -131,8 +142,16 @@ def is_unique_serial(serial: str | None) -> bool:
     return True
 
 
-def is_steamvr_hid_entry(vid: int, product_string: str = "", manufacturer_string: str = "") -> bool:
+def is_steamvr_hid_entry(
+    vid: int,
+    product_string: str = "",
+    manufacturer_string: str = "",
+    *,
+    pid: int = 0,
+) -> bool:
     if vid in STEAMVR_VIDS:
+        return True
+    if vid == DOORMAN_VID and pid == DOORMAN_DONGLE_PID:
         return True
     blob = f"{product_string} {manufacturer_string}".lower()
     return any(k in blob for k in STEAMVR_PRODUCT_KEYWORDS)
@@ -173,6 +192,8 @@ class UsbSteamVrDevice:
     def display_label(self) -> str:
         if self.vid == VALVE_VID and self.pid in VALVE_PID_NAMES:
             base = VALVE_PID_NAMES[self.pid]
+        elif self.vid == DOORMAN_VID and self.pid == DOORMAN_DONGLE_PID:
+            base = "Doorman 무선 동글 (openhouse 2.4GHz)"
         elif self.product_string:
             base = self.product_string
         elif self.vid == HTC_VID:
@@ -195,9 +216,26 @@ class InterlockReport:
     steamvr_running: bool
     steamvr_processes: tuple[str, ...]
     safe_for_flash: bool
-    safe_mode: str  # "blocked" | "ready_app" | "ready_bootloader"
+    safe_mode: str  # "blocked" | "ready_app" | "ready_bootloader" | "ready_multi"
     target_device: UsbSteamVrDevice | None
     block_reasons: tuple[str, ...]
+    watchman_v3_devices: tuple[UsbSteamVrDevice, ...] = ()
+    other_vr_devices: tuple[UsbSteamVrDevice, ...] = ()
+    app_devices: tuple[UsbSteamVrDevice, ...] = ()
+    bootloader_devices: tuple[UsbSteamVrDevice, ...] = ()
+    process_check_failed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.devices and not (self.watchman_v3_devices or self.other_vr_devices):
+            apps = tuple(d for d in self.devices if d.kind == "watchman_v3_app")
+            bls = tuple(d for d in self.devices if d.kind == "watchman_v3_bootloader")
+            others = tuple(d for d in self.devices if d.kind == "other_steamvr")
+            object.__setattr__(self, "app_devices", apps)
+            object.__setattr__(self, "bootloader_devices", bls)
+            object.__setattr__(self, "watchman_v3_devices", apps + bls)
+            object.__setattr__(self, "other_vr_devices", others)
+        if not self.process_check_failed and PROCESS_CHECK_FAILED_SENTINEL in self.steamvr_processes:
+            object.__setattr__(self, "process_check_failed", True)
 
 
 def _physical_device_key(entry: RawHidEntry) -> str:
@@ -257,7 +295,7 @@ def group_steamvr_devices(entries: Iterable[RawHidEntry]) -> tuple[UsbSteamVrDev
     """Filter raw HID entries to SteamVR devices and deduplicate safely (fail-closed)."""
     grouped: dict[str, list[RawHidEntry]] = {}
     for e in entries:
-        if not is_steamvr_hid_entry(e.vid, e.product_string, e.manufacturer_string):
+        if not is_steamvr_hid_entry(e.vid, e.product_string, e.manufacturer_string, pid=e.pid):
             continue
         key = _physical_device_key(e)
         grouped.setdefault(key, []).append(e)
@@ -321,7 +359,7 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
                     serial = line.split("=", 1)[1].strip() or "?"
                 elif line.startswith("HID_NAME="):
                     product = line.split("=", 1)[1].strip()
-            if not is_steamvr_hid_entry(vid, product, ""):
+            if not is_steamvr_hid_entry(vid, product, "", pid=pid):
                 continue
             try:
                 real = os.path.realpath(f"{h}/device/..")
@@ -351,16 +389,17 @@ def enumerate_raw_hid() -> list[RawHidEntry]:
     out: list[RawHidEntry] = []
     for info in hid.enumerate():
         vid = int(info.get("vendor_id", 0))
+        pid = int(info.get("product_id", 0))
         prod = str(info.get("product_string") or "")
         mfg = str(info.get("manufacturer_string") or "")
-        if not is_steamvr_hid_entry(vid, prod, mfg):
+        if not is_steamvr_hid_entry(vid, prod, mfg, pid=pid):
             continue
         p = info.get("path", b"")
         path_str = p.decode("latin1") if isinstance(p, bytes) else str(p)
         out.append(
             RawHidEntry(
                 vid=vid,
-                pid=int(info.get("product_id", 0)),
+                pid=pid,
                 serial=str(info.get("serial_number") or "?"),
                 product_string=prod,
                 manufacturer_string=mfg,
@@ -416,58 +455,85 @@ def _is_watchman_radio(dev: UsbSteamVrDevice) -> bool:
     return dev.vid == VALVE_VID and dev.pid in WATCHMAN_RADIO_PIDS
 
 
+def _is_doorman_dongle(dev: UsbSteamVrDevice) -> bool:
+    return dev.vid == DOORMAN_VID and dev.pid == DOORMAN_DONGLE_PID
+
+
 def _is_hmd_device(dev: UsbSteamVrDevice) -> bool:
     if dev.vid in (HTC_VID, BIGSCREEN_VID, PIMAX_VID, VARJO_VID):
         return True
     return dev.vid == VALVE_VID and dev.pid in VALVE_HMD_PIDS
 
 
-def _build_multi_device_reason(devices: tuple[UsbSteamVrDevice, ...]) -> str:
-    """Build concise, device-specific disconnect guidance without dumping every serial inline."""
-    has_radio = any(_is_watchman_radio(d) for d in devices)
-    has_hmd = any(_is_hmd_device(d) for d in devices)
-    v3_count = sum(1 for d in devices if d.kind in ("watchman_v3_app", "watchman_v3_bootloader"))
-    has_other = any(
-        d.kind == "other_steamvr" and not _is_watchman_radio(d) and not _is_hmd_device(d)
-        for d in devices
-    )
+def classify_other_vr_role(dev: UsbSteamVrDevice) -> str:
+    """Classify a non-Watchman-v3 VR peripheral for clear consumer UI display."""
+    if _is_doorman_dongle(dev):
+        return "doorman_dongle"
+    if _is_watchman_radio(dev):
+        return "watchman_radio"
+    if _is_hmd_device(dev):
+        return "hmd"
+    if dev.vid == VALVE_VID and dev.pid == 0x2012:
+        return "watchman_v2"
+    return "other_vr"
 
-    targets: list[str] = []
+
+def find_app_serial_collisions(app_devices: tuple[UsbSteamVrDevice, ...]) -> tuple[str, ...]:
+    """Return any duplicate non-empty serial numbers shared across multiple physical 28DE:2300 devices."""
+    seen: dict[str, int] = {}
+    for d in app_devices:
+        sn = d.serial.strip().lower()
+        if not sn or sn == "?":
+            continue
+        seen[sn] = seen.get(sn, 0) + 1
+    return tuple(sorted(sn for sn, count in seen.items() if count > 1))
+
+
+def _build_no_watchman_v3_reason(other_vr_devices: tuple[UsbSteamVrDevice, ...]) -> str:
+    if not other_vr_devices:
+        return (
+            "연결된 Watchman v3 기기가 없습니다. "
+            "작업할 Vive Tracker 3.0 또는 Valve Index Controller를 USB 데이터 케이블로 PC에 직결해 주세요."
+        )
+    has_radio = any(_is_watchman_radio(d) or _is_doorman_dongle(d) for d in other_vr_devices)
+    has_hmd = any(_is_hmd_device(d) for d in other_vr_devices)
+    parts: list[str] = []
     if has_radio:
-        targets.append("Watchman 무선 동글 또는 HMD USB 케이블(전원이 꺼져 있어도 내장 리시버 인식됨)")
+        parts.append("무선 동글/리시버")
     if has_hmd:
-        targets.append("VR 헤드셋(HMD) USB 케이블")
-    if v3_count > 1:
-        targets.append("작업 대상 외 추가 트래커/컨트롤러")
-    if has_other or not targets:
-        targets.append("기타 SteamVR/Lighthouse USB 장치")
-
-    note = (
-        "PC 블루투스·베이스 스테이션은 유지해도 됩니다 · 목록은 1번 확인"
-        if has_radio
-        else "상세 목록은 아래 1번 확인"
-    )
+        parts.append("VR 헤드셋(HMD)")
+    if not parts:
+        parts.append("기타 VR 장치")
+    label = " · ".join(parts)
     return (
-        f"SteamVR USB 기기가 {len(devices)}대 동시에 연결되어 있습니다. "
-        f"작업할 기기 1대만 남기고 분리해 주세요: {' / '.join(targets)} ({note})"
+        f"현재 감지된 장치({label} {len(other_vr_devices)}대)는 스왑 대상(Watchman v3)이 아닙니다. "
+        "기존 동글·HMD는 꽂아 두셔도 되며, 작업할 Vive Tracker 3.0 또는 Index Controller를 USB 데이터 케이블로 연결해 주세요."
     )
 
 
 def evaluate_interlock(
     entries: Iterable[RawHidEntry] | None = None,
     process_detector: Callable[[], tuple[str, ...]] = detect_running_steamvr_processes,
+    *,
+    target_device_key: str | None = None,
 ) -> InterlockReport:
-    """Evaluate strict single-device + SteamVR-closed fail-closed safety interlock."""
+    """Evaluate multi-device coexistence & fail-closed safety interlock."""
     raw_entries = list(enumerate_raw_hid()) if entries is None else list(entries)
     devices = group_steamvr_devices(raw_entries)
+    app_devices = tuple(d for d in devices if d.kind == "watchman_v3_app")
+    bootloader_devices = tuple(d for d in devices if d.kind == "watchman_v3_bootloader")
+    watchman_v3_devices = app_devices + bootloader_devices
+    other_vr_devices = tuple(d for d in devices if d.kind == "other_steamvr")
+
     try:
         procs = process_detector()
     except Exception:
         procs = (PROCESS_CHECK_FAILED_SENTINEL,)
+    process_check_failed = PROCESS_CHECK_FAILED_SENTINEL in procs
     steamvr_running = len(procs) > 0
 
     reasons: list[str] = []
-    if PROCESS_CHECK_FAILED_SENTINEL in procs:
+    if process_check_failed:
         reasons.append(
             "실행 중인 SteamVR/VR 프로세스를 확인하지 못했습니다(Fail-Closed 차단). 관리자 권한 또는 시스템 상태를 확인해 주세요."
         )
@@ -476,78 +542,139 @@ def evaluate_interlock(
             f"SteamVR 또는 충돌 가능한 VR 유틸리티가 실행 중입니다 ({', '.join(procs)}). 플래싱 전 모두 종료해 주세요."
         )
 
-    if len(devices) == 0:
+    def _make_report(
+        *,
+        safe_for_flash: bool,
+        safe_mode: str,
+        target_device: UsbSteamVrDevice | None,
+        block_reasons: tuple[str, ...],
+    ) -> InterlockReport:
+        return InterlockReport(
+            devices=devices,
+            steamvr_running=steamvr_running,
+            steamvr_processes=procs,
+            safe_for_flash=safe_for_flash,
+            safe_mode=safe_mode,
+            target_device=target_device,
+            block_reasons=block_reasons,
+            watchman_v3_devices=watchman_v3_devices,
+            other_vr_devices=other_vr_devices,
+            app_devices=app_devices,
+            bootloader_devices=bootloader_devices,
+            process_check_failed=process_check_failed,
+        )
+
+    if len(watchman_v3_devices) == 0:
+        reasons.append(_build_no_watchman_v3_reason(other_vr_devices))
+        return _make_report(
+            safe_for_flash=False,
+            safe_mode="blocked",
+            target_device=None,
+            block_reasons=tuple(reasons),
+        )
+
+    if len(bootloader_devices) >= 2:
         reasons.append(
-            "연결된 SteamVR 기기가 없습니다. 작업할 Vive Tracker 3.0 또는 Index Controller 1대만 USB 데이터 케이블로 직결해 주세요."
+            f"Bootloader 모드(28DE:2301) 기기가 {len(bootloader_devices)}대 동시에 연결되어 있습니다. "
+            "오플래싱 방지를 위해 복구할 Bootloader 기기 1대만 남기고 나머지를 분리해 주세요."
         )
-        return InterlockReport(
-            devices=devices,
-            steamvr_running=steamvr_running,
-            steamvr_processes=procs,
+        return _make_report(
             safe_for_flash=False,
             safe_mode="blocked",
             target_device=None,
             block_reasons=tuple(reasons),
         )
 
-    if len(devices) > 1:
-        reasons.append(_build_multi_device_reason(devices))
-        return InterlockReport(
-            devices=devices,
-            steamvr_running=steamvr_running,
-            steamvr_processes=procs,
+    collided_serials = find_app_serial_collisions(app_devices)
+    if collided_serials:
+        reasons.append(
+            "서로 다른 물리 Watchman v3 기기가 동일한 시리얼 번호를 보고하고 있습니다(시리얼 충돌 — Fail-Closed 차단). "
+            "오플래싱 방지를 위해 작업할 기기 1대만 연결해 주세요."
+        )
+        return _make_report(
             safe_for_flash=False,
             safe_mode="blocked",
             target_device=None,
             block_reasons=tuple(reasons),
         )
 
-    only = devices[0]
-    if only.kind == "other_steamvr":
-        if _is_watchman_radio(only):
-            reasons.append(
-                f"감지된 기기({only.display_label})는 Watchman 무선 리시버입니다. "
-                "동글 또는 HMD USB 케이블을 분리하고 작업할 기기 1대만 USB 데이터 케이블로 직결해 주세요. "
-                "(PC 블루투스·베이스 스테이션은 유지해도 됩니다.)"
-            )
-        elif _is_hmd_device(only):
-            reasons.append(
-                f"감지된 기기({only.display_label})는 VR 헤드셋(HMD)입니다. "
-                "HMD USB 케이블을 분리하고 작업할 기기 1대만 USB 데이터 케이블로 직결해 주세요."
-            )
-        else:
-            reasons.append(
-                f"연결된 기기({only.display_label})는 Watchman v3 트래커/컨트롤러가 아닙니다. "
-                "분리 후 작업할 기기 1대만 USB 데이터 케이블로 직결해 주세요."
-            )
-        return InterlockReport(
-            devices=devices,
-            steamvr_running=steamvr_running,
-            steamvr_processes=procs,
-            safe_for_flash=False,
-            safe_mode="blocked",
-            target_device=None,
-            block_reasons=tuple(reasons),
+    # Resolve target candidate if explicitly selected or uniquely attached
+    resolved_target: UsbSteamVrDevice | None = None
+    if target_device_key is not None:
+        resolved_target = next(
+            (d for d in watchman_v3_devices if d.device_key == target_device_key),
+            None,
         )
+    elif len(watchman_v3_devices) == 1:
+        resolved_target = watchman_v3_devices[0]
 
     if steamvr_running:
-        return InterlockReport(
-            devices=devices,
-            steamvr_running=True,
-            steamvr_processes=procs,
+        return _make_report(
             safe_for_flash=False,
             safe_mode="blocked",
-            target_device=only,
+            target_device=resolved_target,
             block_reasons=tuple(reasons),
         )
 
-    mode = "ready_app" if only.kind == "watchman_v3_app" else "ready_bootloader"
-    return InterlockReport(
-        devices=devices,
-        steamvr_running=False,
-        steamvr_processes=(),
+    if target_device_key is not None:
+        if resolved_target is None:
+            reasons.append("선택한 대상 Watchman v3 기기를 현재 USB 목록에서 찾을 수 없습니다.")
+            return _make_report(
+                safe_for_flash=False,
+                safe_mode="blocked",
+                target_device=None,
+                block_reasons=tuple(reasons),
+            )
+        if resolved_target.kind == "watchman_v3_app":
+            if len(bootloader_devices) > 0:
+                reasons.append(
+                    "이미 Bootloader(28DE:2301) 상태인 기기가 함께 연결되어 있어 정상 기기 스왑을 차단합니다. "
+                    "먼저 Bootloader 기기를 분리하거나 복구해 주세요."
+                )
+                return _make_report(
+                    safe_for_flash=False,
+                    safe_mode="blocked",
+                    target_device=resolved_target,
+                    block_reasons=tuple(reasons),
+                )
+            if len(app_devices) >= 2 and not is_unique_serial(resolved_target.serial):
+                reasons.append(
+                    "다중 Watchman v3 기기 공존 상태에서는 고유 시리얼이 없는 기기를 선별 스왑할 수 없습니다. "
+                    "다른 Watchman v3 기기를 잠시 분리한 뒤 다시 시도해 주세요."
+                )
+                return _make_report(
+                    safe_for_flash=False,
+                    safe_mode="blocked",
+                    target_device=resolved_target,
+                    block_reasons=tuple(reasons),
+                )
+            return _make_report(
+                safe_for_flash=True,
+                safe_mode="ready_app",
+                target_device=resolved_target,
+                block_reasons=(),
+            )
+        return _make_report(
+            safe_for_flash=True,
+            safe_mode="ready_bootloader",
+            target_device=resolved_target,
+            block_reasons=(),
+        )
+
+    if len(watchman_v3_devices) == 1:
+        assert resolved_target is not None
+        mode = "ready_app" if resolved_target.kind == "watchman_v3_app" else "ready_bootloader"
+        return _make_report(
+            safe_for_flash=True,
+            safe_mode=mode,
+            target_device=resolved_target,
+            block_reasons=(),
+        )
+
+    # Multiple Watchman v3 devices attached (<= 1 bootloader, no serial collisions, processes safe)
+    return _make_report(
         safe_for_flash=True,
-        safe_mode=mode,
-        target_device=only,
+        safe_mode="ready_multi",
+        target_device=None,
         block_reasons=(),
     )

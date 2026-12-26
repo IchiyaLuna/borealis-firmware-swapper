@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import json
 import struct
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
 from borealis_swapper.core.device_db import classify_hwid
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.watchman_hid import (
+    R_COMMAND,
+    R_CONF_PIECE,
+    R_CONF_START,
+    R_TEXT,
+    R_VERSION,
     DeviceSnapshot,
+    WatchmanCancelledError,
     WatchmanClient,
+    WatchmanHidError,
+    _HidapiTransport,
     classify_radio_version,
     parse_aurora_design_from_log,
     parse_battery_console,
@@ -22,6 +34,7 @@ from borealis_swapper.core.watchman_hid import (
     parse_console_info,
     parse_flash_info,
     parse_radio_version_from_log,
+    parse_stored_config_metadata,
     parse_version_report,
 )
 
@@ -295,6 +308,282 @@ class TestWatchmanParsersAndVerdict(unittest.TestCase):
         with mock.patch("borealis_swapper.core.watchman_hid.open_hid_transport", side_effect=fake_open):
             with WatchmanClient.open("mock-path", "LHR-1"):
                 pass
+
+    def test_restart_uses_single_shot_not_80_retries(self) -> None:
+        calls: list[bytes] = []
+
+        class _FailingSetTransport:
+            def get_feature(self, report_id: int) -> bytes:
+                return bytes([report_id]) + bytes(63)
+
+            def set_feature(self, data: bytes) -> None:
+                calls.append(bytes(data))
+                raise OSError("send_feature_report(0x16, 65B) failed: Win32 0x1F")
+
+            def close(self) -> None:
+                pass
+
+        cli = WatchmanClient(_FailingSetTransport(), serial="LHR-1")
+        with self.assertRaisesRegex(WatchmanHidError, "Win32 0x1F"):
+            cli.restart(bootloader=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], bytes([R_COMMAND, 2]))
+
+    def test_hidapi_transport_captures_hid_error_and_kind2_hid_exception(self) -> None:
+        # kind == 1 (cython-hidapi `hid.device()`) with `error()` Win32 diagnostic
+        class _FakeCythonDevice:
+            def open_path(self, _p: bytes) -> None:
+                pass
+
+            def send_feature_report(self, _buf: list[int]) -> int:
+                return -1
+
+            def get_feature_report(self, _rid: int, _size: int) -> list[int]:
+                return []
+
+            def error(self) -> str:
+                return "DeviceIoControl: (0x0000001F) A device attached to the system is not functioning."
+
+            def close(self) -> None:
+                pass
+
+        fake_hid_v1 = types.SimpleNamespace(device=_FakeCythonDevice)
+        with mock.patch.dict(sys.modules, {"hid": fake_hid_v1}):
+            tr1 = _HidapiTransport("mock://p1")
+            self.assertEqual(tr1.kind, 1)
+            with self.assertRaisesRegex(OSError, "0x0000001F"):
+                tr1.set_feature(bytes([R_COMMAND, 2, 0, 0]))
+            with self.assertRaisesRegex(OSError, "0x0000001F"):
+                tr1.get_feature(0x05)
+
+        # kind == 2 (ctypes `hid.Device`) raising `HIDException` (not a subclass of OSError!)
+        class _FakeHIDException(Exception):
+            pass
+
+        class _FakeCtypesDevice:
+            def __init__(self, path: bytes) -> None:
+                self.path = path
+
+            def send_feature_report(self, _buf: bytes) -> int:
+                raise _FakeHIDException("hid_send_feature_report failed: invalid parameter")
+
+            def get_feature_report(self, _rid: int, _size: int) -> bytes:
+                raise _FakeHIDException("hid_get_feature_report timeout")
+
+            def close(self) -> None:
+                pass
+
+        fake_hid_v2 = types.SimpleNamespace(Device=_FakeCtypesDevice, HIDException=_FakeHIDException)
+        with mock.patch.dict(sys.modules, {"hid": fake_hid_v2}):
+            tr2 = _HidapiTransport("mock://p2")
+            self.assertEqual(tr2.kind, 2)
+            cli = WatchmanClient(tr2, serial="LHR-2")
+            with self.assertRaisesRegex(WatchmanHidError, "invalid parameter"):
+                cli.restart(bootloader=True)
+            with self.assertRaisesRegex(WatchmanHidError, "timeout"):
+                cli.get_report(0x05, tries=1, delay_s=0.0)
+
+    def test_hidapi_transport_windows_65b_to_64b_fallback(self) -> None:
+        sent_lengths: list[int] = []
+
+        class _Win64OnlyDevice:
+            def open_path(self, _p: bytes) -> None:
+                pass
+
+            def send_feature_report(self, buf: list[int]) -> int:
+                sent_lengths.append(len(buf))
+                if len(buf) == 65:
+                    return -1
+                return len(buf)
+
+            def error(self) -> str:
+                return "ERROR_INVALID_USER_BUFFER (0x000006F8)"
+
+            def close(self) -> None:
+                pass
+
+        fake_hid = types.SimpleNamespace(device=_Win64OnlyDevice)
+        with (
+            mock.patch.dict(sys.modules, {"hid": fake_hid}),
+            mock.patch("borealis_swapper.core.watchman_hid.os.name", "nt"),
+        ):
+            tr = _HidapiTransport("mock://win")
+            # Normal report tries 65B -> falls back to 64B and caches 64B
+            tr.set_feature(bytes([R_TEXT, 0, 1, ord("i")]))
+            tr.set_feature(bytes([R_TEXT, 0, 1, ord("n")]))
+            self.assertEqual(sent_lengths, [65, 64, 64])
+
+            # Explicit sized call for R_COMMAND probes exact size requested
+            sent_lengths.clear()
+            with self.assertRaisesRegex(OSError, "0x000006F8"):
+                tr.set_feature_sized(bytes([R_COMMAND, 2, 0, 0]), 65)
+            tr.set_feature_sized(bytes([R_COMMAND, 2, 0, 0]), 64)
+            self.assertEqual(sent_lengths, [65, 64])
+
+    def test_read_stored_config_retries_full_stream_from_0x10_on_chunk_loss_and_zlib_error(self) -> None:
+        payload = json.dumps({"device_serial_number": "LHR-RETRY1", "device_class": "generic_tracker"})
+        compressed = zlib.compress(payload.encode("utf-8"), 9)
+        start_calls = 0
+
+        class _FlakyConfTransport:
+            def __init__(self, fail_modes: list[str]) -> None:
+                self.fail_modes = list(fail_modes)
+                self.attempt = 0
+                self.pos = 0
+
+            def get_feature(self, report_id: int) -> bytes:
+                nonlocal start_calls
+                out = bytearray(64)
+                out[0] = report_id
+                if report_id == R_CONF_START:
+                    start_calls += 1
+                    self.attempt += 1
+                    self.pos = 0
+                    out[1] = (len(compressed) >> 8) & 0xFF
+                    out[2] = len(compressed) & 0xFF
+                    return bytes(out)
+                if report_id == R_CONF_PIECE:
+                    mode = self.fail_modes[self.attempt - 1] if self.attempt <= len(self.fail_modes) else "ok"
+                    if mode == "drop_chunk" and self.pos > 0:
+                        out[1] = 0  # Premature end of stream
+                        return bytes(out)
+                    rem = len(compressed) - self.pos
+                    n = min(62, rem)
+                    chunk = bytearray(compressed[self.pos : self.pos + n])
+                    if mode == "corrupt_zlib" and self.pos == 0 and chunk:
+                        chunk[0] ^= 0xFF
+                    out[1] = n
+                    out[2 : 2 + n] = chunk
+                    self.pos += n
+                    return bytes(out)
+                raise OSError("unexpected report")
+
+            def set_feature(self, _data: bytes) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        # Attempt 1: premature chunk drop -> Attempt 2: corrupt zlib -> Attempt 3: succeeds!
+        cli = WatchmanClient(_FlakyConfTransport(["drop_chunk", "corrupt_zlib", "ok"]), serial="LHR-RETRY1")
+        got_comp, got_text = cli.read_stored_config(max_attempts=3, retry_delay_s=0.0)
+        self.assertEqual(start_calls, 3)
+        self.assertEqual(got_comp, compressed)
+        self.assertEqual(got_text, payload)
+
+        # Always failing -> raises after 3 attempts
+        start_calls = 0
+        cli_fail = WatchmanClient(
+            _FlakyConfTransport(["corrupt_zlib", "corrupt_zlib", "corrupt_zlib"]),
+            serial="LHR-RETRY2",
+        )
+        with self.assertRaisesRegex(WatchmanHidError, "3회 시도"):
+            cli_fail.read_stored_config(max_attempts=3, retry_delay_s=0.0)
+        self.assertEqual(start_calls, 3)
+
+    def test_inspect_device_skips_console_for_hmd_and_unsupported_hwid(self) -> None:
+        def _run_light_inspect(hwid: int, conf_dict: dict) -> tuple[DeviceSnapshot, list[int]]:
+            compressed = zlib.compress(json.dumps(conf_dict).encode("utf-8"), 9)
+            report_ids_seen: list[int] = []
+
+            class _LightTransport:
+                def __init__(self) -> None:
+                    self.pos = 0
+
+                def get_feature(self, report_id: int) -> bytes:
+                    report_ids_seen.append(report_id)
+                    out = bytearray(64)
+                    out[0] = report_id
+                    if report_id == R_VERSION:
+                        struct.pack_into("<I", out, 1, 1700000000)
+                        struct.pack_into("<I", out, 41, hwid)
+                        struct.pack_into("<H", out, 49, 538)
+                        return bytes(out)
+                    if report_id == R_CONF_START:
+                        self.pos = 0
+                        out[1] = (len(compressed) >> 8) & 0xFF
+                        out[2] = len(compressed) & 0xFF
+                        return bytes(out)
+                    if report_id == R_CONF_PIECE:
+                        rem = len(compressed) - self.pos
+                        n = min(62, rem)
+                        out[1] = n
+                        out[2 : 2 + n] = compressed[self.pos : self.pos + n]
+                        self.pos += n
+                        return bytes(out)
+                    raise AssertionError(f"Console report 0x{report_id:02X} MUST NOT be sent!")
+
+                def set_feature(self, data: bytes) -> None:
+                    raise AssertionError(f"SET report 0x{data[0]:02X} MUST NOT be sent!")
+
+                def close(self) -> None:
+                    pass
+
+            cli = WatchmanClient(_LightTransport(), serial="LHR-HMD001", usb_path="mock://hmd")
+            return cli.inspect_device(), report_ids_seen
+
+        # 1) Wired 28DE:2300 HMD (e.g. Bigscreen Beyond 2e) -> skips ALL console commands!
+        snap_hmd, seen_hmd = _run_light_inspect(
+            0x99000001,
+            {
+                "device_class": "hmd",
+                "manufacturer": "Bigscreen",
+                "model_number": "Beyond 2e",
+                "device_serial_number": "LHR-BSB2E001",
+            },
+        )
+        self.assertTrue(snap_hmd.is_hmd)
+        self.assertFalse(snap_hmd.is_swappable)
+        self.assertTrue(snap_hmd.console_skipped)
+        self.assertEqual(snap_hmd.friendly_name, "Bigscreen Beyond 2e HMD")
+        self.assertEqual(snap_hmd.serial, "LHR-BSB2E001")
+        self.assertNotIn(R_TEXT, seen_hmd)
+
+        # 2) Even if an HMD had a supported Tracker 3.0 HWID, device_class=="hmd" STILL locks & skips console!
+        snap_spoof_hmd, seen_spoof = _run_light_inspect(
+            0x84020109,
+            {"device_class": "hmd", "manufacturer": "Pimax", "model_number": "Dream Air"},
+        )
+        self.assertTrue(snap_spoof_hmd.is_hmd)
+        self.assertFalse(snap_spoof_hmd.is_swappable)
+        self.assertTrue(snap_spoof_hmd.console_skipped)
+        self.assertNotIn(R_TEXT, seen_spoof)
+
+        # 3) Unsupported Watchman v3 HWID (e.g. Vive Tracker 2.0 0x84020006) -> skips console!
+        snap_v2, seen_v2 = _run_light_inspect(
+            0x84020006,
+            {"device_class": "generic_tracker", "model_number": "VIVE Tracker Pro MV"},
+        )
+        self.assertFalse(snap_v2.is_hmd)
+        self.assertFalse(snap_v2.is_swappable)
+        self.assertTrue(snap_v2.console_skipped)
+        self.assertNotIn(R_TEXT, seen_v2)
+
+        meta = parse_stored_config_metadata(json.dumps({"device_class": "hmd", "model_number": "Beyond"}))
+        self.assertEqual(meta.device_class, "hmd")
+        self.assertEqual(meta.model_number, "Beyond")
+
+    def test_watchman_client_cooperative_cancel_aborts_immediately(self) -> None:
+        cancel = threading.Event()
+        attempts = 0
+
+        class _SlowFailingTransport:
+            def get_feature(self, _rid: int) -> bytes:
+                nonlocal attempts
+                attempts += 1
+                cancel.set()  # Cancel during first retry sleep
+                raise OSError("transient busy")
+
+            def set_feature(self, _data: bytes) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        cli = WatchmanClient(_SlowFailingTransport(), serial="LHR-C1", cancel_event=cancel)
+        with self.assertRaises(WatchmanCancelledError):
+            cli.get_report(R_VERSION, tries=50, delay_s=5.0)
+        self.assertEqual(attempts, 1)
 
 
 if __name__ == "__main__":

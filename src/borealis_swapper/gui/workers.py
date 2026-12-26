@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,16 +38,19 @@ from borealis_swapper.core.native_builder import (
 from borealis_swapper.core.state_store import InstalledVerdict, StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
 from borealis_swapper.core.swap_engine import SwapEngine, SwapPlan, SwapResult
-from borealis_swapper.core.usb_scanner import InterlockReport, evaluate_interlock, is_unique_serial
-from borealis_swapper.core.watchman_hid import DeviceSnapshot, WatchmanClient, WatchmanHidError
-
-
-@dataclass(frozen=True)
-class ScanOutcome:
-    interlock: InterlockReport
-    snapshot: DeviceSnapshot | None
-    verdict: InstalledVerdict | None
-    inspect_error: str | None
+from borealis_swapper.core.usb_scanner import (
+    InterlockReport,
+    UsbSteamVrDevice,
+    evaluate_interlock,
+    is_unique_serial,
+)
+from borealis_swapper.core.watchman_hid import (
+    DeviceSnapshot,
+    WatchmanCancelledError,
+    WatchmanClient,
+    WatchmanHidError,
+)
+from borealis_swapper.gui.viewmodels import ScannedDeviceEntry, ScanOutcome
 
 
 class DeviceScanWorker(QThread):
@@ -56,16 +61,56 @@ class DeviceScanWorker(QThread):
         store: StateStore,
         *,
         force_inspect: bool = True,
+        cached_snapshots: dict[str, DeviceSnapshot] | None = None,
         cached_device_key: str | None = None,
         cached_snapshot: DeviceSnapshot | None = None,
     ) -> None:
         super().__init__()
         self.store = store
         self.force_inspect = force_inspect
-        self.cached_device_key = cached_device_key
-        self.cached_snapshot = cached_snapshot
+        self._cancel_event = threading.Event()
+        cache: dict[str, DeviceSnapshot] = dict(cached_snapshots) if cached_snapshots else {}
+        if cached_device_key and cached_snapshot is not None and cached_device_key not in cache:
+            cache[cached_device_key] = cached_snapshot
+        self.cached_snapshots = cache
+
+    def cancel(self) -> None:
+        """Cooperatively cancel in-flight HID inspection so all handles close immediately."""
+        self._cancel_event.set()
+        self.requestInterruption()
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set() or self.isInterruptionRequested()
+
+    def _inspect_app_device(self, dev: UsbSteamVrDevice) -> tuple[DeviceSnapshot | None, str | None]:
+        cached = None if self.force_inspect else self.cached_snapshots.get(dev.device_key)
+        if cached is not None and any(p == cached.usb_path for _, p in dev.interface_paths):
+            return cached, None
+
+        cand_paths = [dev.primary_path] + [
+            p for iface, p in dev.interface_paths if iface in (0, -1) and p != dev.primary_path
+        ]
+        last_exc: Exception | None = None
+        for cand_path in cand_paths:
+            if self._is_cancelled():
+                return None, None
+            try:
+                with WatchmanClient.open(
+                    cand_path,
+                    dev.serial,
+                    cancel_event=self._cancel_event,
+                ) as cli:
+                    snap = cli.inspect_device()
+                return snap, None
+            except WatchmanCancelledError:
+                return None, None
+            except (WatchmanHidError, OSError) as exc:
+                last_exc = exc
+        return None, str(last_exc) if last_exc is not None else None
 
     def run(self) -> None:
+        if self._is_cancelled():
+            return
         try:
             interlock = evaluate_interlock()
         except Exception as exc:
@@ -78,58 +123,154 @@ class DeviceScanWorker(QThread):
                 target_device=None,
                 block_reasons=(f"USB 장치 스캔 오류: {exc}",),
             )
-            self.finished_scan.emit(ScanOutcome(interlock, None, None, str(exc)))
+            if not self._is_cancelled():
+                self.finished_scan.emit(
+                    ScanOutcome(
+                        interlock=interlock,
+                        device_entries=(),
+                        other_vr_devices=(),
+                        scanned_at=int(time.time()),
+                        inspect_error=str(exc),
+                    )
+                )
             return
 
-        snapshot: DeviceSnapshot | None = None
-        verdict: InstalledVerdict | None = None
-        inspect_err: str | None = None
+        entries: list[ScannedDeviceEntry] = []
+        has_bootloader_coexisting = len(interlock.bootloader_devices) > 0
 
-        if (
-            interlock.target_device is not None
-            and interlock.target_device.kind == "watchman_v3_app"
-            and interlock.target_device.has_control_interface
-            and not interlock.steamvr_running
-        ):
-            can_reuse_cache = (
-                not self.force_inspect
-                and self.cached_snapshot is not None
-                and self.cached_device_key == interlock.target_device.device_key
-                and any(p == self.cached_snapshot.usb_path for _, p in interlock.target_device.interface_paths)
-            )
-            if can_reuse_cache:
-                assert self.cached_snapshot is not None
-                snapshot = self.cached_snapshot
-                verdict = self.store.resolve_installed_status(snapshot)
+        for dev in interlock.watchman_v3_devices:
+            if self._is_cancelled():
+                return
+
+            if dev.kind == "watchman_v3_bootloader":
+                known_bt = (
+                    self.store.get_known_device_board(dev.serial)
+                    if is_unique_serial(dev.serial)
+                    else None
+                )
+                multi_bl = len(interlock.bootloader_devices) >= 2
+                lock_reason = (
+                    "Bootloader(28DE:2301) 기기가 2대 이상 연결되어 복구할 1대만 남기고 분리해야 합니다."
+                    if multi_bl
+                    else ""
+                )
+                entries.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error=None,
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=(not multi_bl and not interlock.steamvr_running),
+                        lock_reason=lock_reason,
+                        display_name="Watchman v3 복구 모드 (Bootloader)",
+                        known_bootloader_board=known_bt,
+                    )
+                )
+                continue
+
+            # Normal Watchman v3 Application (`28DE:2300`)
+            if interlock.steamvr_running or interlock.process_check_failed:
+                entries.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error=None,
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=False,
+                        lock_reason="SteamVR/경합 VR 프로그램 종료 후 상세 정보를 조회할 수 있습니다.",
+                        display_name=dev.product_string or "Watchman v3 기기",
+                    )
+                )
+                continue
+
+            if not dev.has_control_interface:
+                entries.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error="Windows HID 제어 인터페이스(mi_00) 바인딩 대기 중",
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=False,
+                        lock_reason="Windows USB 드라이버 인식 대기 중입니다. 잠시 후 자동 갱신됩니다.",
+                        display_name=dev.product_string or "Watchman v3 기기",
+                    )
+                )
+                continue
+
+            snap, inspect_err = self._inspect_app_device(dev)
+            if self._is_cancelled():
+                return
+
+            if snap is None:
+                entries.append(
+                    ScannedDeviceEntry(
+                        usb_device=dev,
+                        snapshot=None,
+                        verdict=None,
+                        inspect_error=inspect_err,
+                        is_hmd_locked=False,
+                        is_unsupported_locked=False,
+                        is_swappable=False,
+                        lock_reason=inspect_err or "장치 HID 응답을 읽지 못했습니다.",
+                        display_name=dev.product_string or "Watchman v3 기기",
+                    )
+                )
+                continue
+
+            is_hmd = snap.is_hmd
+            is_unsupported = not snap.identity.is_poc_supported
+            verdict: InstalledVerdict | None = None
+            lock_reason = ""
+            if is_hmd:
+                lock_reason = "유선 VR 헤드셋(HMD)은 오플래싱 방지를 위해 보호 잠금되어 있습니다. 연결을 유지해도 안전합니다."
+            elif is_unsupported:
+                lock_reason = "현재 버전은 VIVE Tracker 3.0과 Valve Index Controller만 스왑을 지원합니다."
+            elif has_bootloader_coexisting:
+                lock_reason = "Bootloader(28DE:2301) 기기가 연결되어 있어 먼저 해당 기기를 복구하거나 분리해야 합니다."
             else:
-                dev = interlock.target_device
-                cand_paths = [dev.primary_path] + [
-                    p for iface, p in dev.interface_paths if iface in (0, -1) and p != dev.primary_path
-                ]
-                last_exc: Exception | None = None
-                for cand_path in cand_paths:
-                    try:
-                        with WatchmanClient.open(cand_path, dev.serial) as cli:
-                            snapshot = cli.inspect_device()
-                        break
-                    except (WatchmanHidError, OSError) as exc:
-                        last_exc = exc
-                if snapshot is not None:
-                    if (
-                        snapshot.identity.is_poc_supported
-                        and snapshot.identity.profile is not None
-                        and is_unique_serial(snapshot.serial)
-                    ):
-                        self.store.record_device_identity(
-                            snapshot.serial,
-                            snapshot.identity.profile.board_type,
-                            snapshot.identity.hwid,
-                        )
-                    verdict = self.store.resolve_installed_status(snapshot)
-                elif last_exc is not None:
-                    inspect_err = str(last_exc)
+                if snap.identity.profile is not None and is_unique_serial(snap.serial):
+                    self.store.record_device_identity(
+                        snap.serial,
+                        snap.identity.profile.board_type,
+                        snap.identity.hwid,
+                    )
+                verdict = self.store.resolve_installed_status(snap)
 
-        self.finished_scan.emit(ScanOutcome(interlock, snapshot, verdict, inspect_err))
+            entries.append(
+                ScannedDeviceEntry(
+                    usb_device=dev,
+                    snapshot=snap,
+                    verdict=verdict,
+                    inspect_error=None,
+                    is_hmd_locked=is_hmd,
+                    is_unsupported_locked=(not is_hmd and is_unsupported),
+                    is_swappable=(not is_hmd and not is_unsupported and not has_bootloader_coexisting),
+                    lock_reason=lock_reason,
+                    display_name=snap.friendly_name,
+                )
+            )
+
+        if self._is_cancelled():
+            return
+
+        first_entry = entries[0] if len(entries) == 1 else None
+        self.finished_scan.emit(
+            ScanOutcome(
+                interlock=interlock,
+                device_entries=tuple(entries),
+                other_vr_devices=interlock.other_vr_devices,
+                scanned_at=int(time.time()),
+                snapshot=first_entry.snapshot if first_entry else None,
+                verdict=first_entry.verdict if first_entry else None,
+                inspect_error=first_entry.inspect_error if first_entry else None,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -462,6 +603,7 @@ class StockDownloadWorker(QThread):
 class SwapWorker(QThread):
     log_line = Signal(str)
     step_changed = Signal(int, int, str)
+    lwu_progress = Signal(int, str)
     succeeded = Signal(object)  # SwapResult
     failed = Signal(str)
 
@@ -485,6 +627,7 @@ class SwapWorker(QThread):
                 self.plan,
                 log=self.log_line.emit,
                 step_cb=self.step_changed.emit,
+                lwu_progress_cb=self.lwu_progress.emit,
             )
             self.succeeded.emit(res)
         except Exception as exc:

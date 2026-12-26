@@ -1,0 +1,377 @@
+"""Pure-Python unit tests for Phase 3 GUI ViewModels, card states, readiness, and packaging."""
+
+from __future__ import annotations
+
+import ast
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from borealis_swapper import __version__
+from borealis_swapper.config import resource_path
+from borealis_swapper.core.device_db import classify_hwid
+from borealis_swapper.core.github_sync import RemoteCommitInfo, UpstreamUpdateStatus
+from borealis_swapper.core.state_store import StateStore
+from borealis_swapper.core.steamvr_locator import SteamVrInstallation, StockFirmwareSelection
+from borealis_swapper.core.usb_scanner import (
+    DOORMAN_DONGLE_PID,
+    DOORMAN_VID,
+    VALVE_VID,
+    WATCHMAN_V3_APP_PID,
+    WATCHMAN_V3_BOOTLOADER_PID,
+    InterlockReport,
+    UsbSteamVrDevice,
+)
+from borealis_swapper.core.watchman_hid import (
+    BatteryStatus,
+    BeamScheduleStatus,
+    ConsoleInfoStatus,
+    DeviceSnapshot,
+    FlashRegionStatus,
+    parse_version_report,
+)
+from borealis_swapper.gui.viewmodels import (
+    ScannedDeviceEntry,
+    ScanOutcome,
+    build_device_card_models,
+    build_other_vr_items,
+    build_safety_banner_model,
+    compute_overall_swap_percent,
+    evaluate_action_readiness,
+    make_done_focus_state,
+    make_error_focus_state,
+    make_flashing_focus_state,
+    make_preparing_focus_state,
+    pick_default_selected_device_key,
+)
+
+
+def _make_snapshot(
+    *,
+    serial: str,
+    hwid: int,
+    is_borealis: bool,
+    aurora_design: int | None,
+    app_crc: int = 0x12345678,
+    radio_version: int | None = 0x6A00003F,
+    device_class: str | None = None,
+    model_number: str | None = None,
+    manufacturer: str | None = None,
+) -> DeviceSnapshot:
+    buf = bytearray(64)
+    buf[0] = 0x05
+    struct.pack_into("<I", buf, 1, 1798049792)
+    struct.pack_into("<I", buf, 41, hwid)
+    struct.pack_into("<H", buf, 49, 538)
+    vr = parse_version_report(bytes(buf))
+    return DeviceSnapshot(
+        serial=serial,
+        usb_path=f"mock://{serial}",
+        version_report=vr,
+        identity=classify_hwid(hwid),
+        console_info=ConsoleInfoStatus(
+            serial=serial,
+            hwid=hwid,
+            app_version=vr.fw_timestamp,
+            git_tag="borealis" if is_borealis else "stock",
+            radio_version=radio_version,
+            fpga_version=538,
+        ),
+        flash_regions={
+            "application": FlashRegionStatus("application", 0x412000, 0x443FFF, 120000, 204800, app_crc, 1),
+            "ice40_image": FlashRegionStatus("ice40_image", 0x444000, 0x457FFF, 78000, 81920, 0xABCDEF01, 1),
+        },
+        aurora_design_log=aurora_design,
+        beam_status=(
+            BeamScheduleStatus("on", "running", "still", "good", bool(aurora_design), 4, 3.0, 20, "")
+            if is_borealis
+            else None
+        ),
+        battery=BatteryStatus(88, 4050, -80, "not charging", ""),
+        device_class=device_class,
+        model_number=model_number,
+        manufacturer=manufacturer,
+        console_skipped=bool(device_class == "hmd"),
+    )
+
+
+class TestGuiViewModels(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = StateStore(self.root / "state.json")
+        self.lwu = self.root / "lighthouse_watchman_update.exe"
+        self.lwu.write_text("fake", encoding="utf-8")
+        self.steamvr = SteamVrInstallation(self.root, self.lwu, None)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_device_cards_render_badges_locks_and_other_vr_peripherals(self) -> None:
+        old_sha = "1111111" + "a" * 33
+        new_sha = "2222222" + "b" * 33
+        fake_fw = self.root / "borealis_v3.fw"
+        fake_fw.write_bytes(b"fw")
+        self.store.record_build(
+            board_type="vive_tracker_ver3",
+            commit_sha=old_sha,
+            build_epoch=1798049792,
+            fw_path=fake_fw,
+            bin_path=self.root / "fw.bin",
+            app_raw_size=1024,
+            app_raw_crc32=0x12345678,
+            fw_sha256="aa" * 32,
+        )
+        upstream = UpstreamUpdateStatus(
+            remote_commit=RemoteCommitInfo(new_sha, new_sha[:7], 1798050000, "2026-12-26T00:00:00Z", "New fix"),
+            local_commit_sha=old_sha,
+            source_update_available=True,
+            compare_status="update_available",
+            ahead_by=2,
+            compare_url="https://github.com/Nyabsi/Borealis",
+            recent_commits=(),
+            remote_aurora=None,
+            local_aurora_tag=None,
+            local_aurora_sha256=None,
+            aurora_update_available=False,
+            checked_at=1798050000,
+        )
+
+        # 1) Vive Tracker 3.0 on older Borealis + Doorman radio
+        snap_trk = _make_snapshot(
+            serial="LHR-TRK01",
+            hwid=0x84020109,
+            is_borealis=True,
+            aurora_design=2,
+            app_crc=0x12345678,
+            radio_version=0x6A00003F,
+        )
+        verdict_trk = self.store.resolve_installed_status(snap_trk)
+        usb_trk = UsbSteamVrDevice(
+            "28de:2300:LHR-TRK01", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-TRK01", "Watchman", "Valve",
+            "mock://LHR-TRK01", ((0, "mock://LHR-TRK01"),), "watchman_v3_app",
+        )
+        entry_trk = ScannedDeviceEntry(
+            usb_device=usb_trk, snapshot=snap_trk, verdict=verdict_trk, inspect_error=None,
+            is_hmd_locked=False, is_unsupported_locked=False, is_swappable=True, lock_reason="",
+            display_name=snap_trk.friendly_name,
+        )
+
+        # 2) Wired Bigscreen Beyond 2e HMD sharing 28DE:2300 -> HMD protected lock!
+        snap_hmd = _make_snapshot(
+            serial="LHR-BSB01",
+            hwid=0x99000001,
+            is_borealis=False,
+            aurora_design=None,
+            radio_version=None,
+            device_class="hmd",
+            manufacturer="Bigscreen",
+            model_number="Beyond 2e",
+        )
+        usb_hmd = UsbSteamVrDevice(
+            "28de:2300:LHR-BSB01", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-BSB01", "Beyond", "Bigscreen",
+            "mock://LHR-BSB01", ((0, "mock://LHR-BSB01"),), "watchman_v3_app",
+        )
+        entry_hmd = ScannedDeviceEntry(
+            usb_device=usb_hmd, snapshot=snap_hmd, verdict=None, inspect_error=None,
+            is_hmd_locked=True, is_unsupported_locked=False, is_swappable=False,
+            lock_reason="유선 VR 헤드셋(HMD)은 보호 잠금되어 있습니다.",
+            display_name=snap_hmd.friendly_name,
+        )
+
+        # 3) Doorman dongle in other_vr_devices
+        doorman = UsbSteamVrDevice(
+            "6767:0727:DM01", DOORMAN_VID, DOORMAN_DONGLE_PID, "DM01", "Doorman", "openhouse",
+            "mock://dm", ((0, "mock://dm"),), "other_steamvr",
+        )
+
+        rep = InterlockReport(
+            devices=(usb_trk, usb_hmd, doorman),
+            steamvr_running=False,
+            steamvr_processes=(),
+            safe_for_flash=True,
+            safe_mode="ready_multi",
+            target_device=None,
+            block_reasons=(),
+        )
+        outcome = ScanOutcome(
+            interlock=rep,
+            device_entries=(entry_trk, entry_hmd),
+            other_vr_devices=(doorman,),
+            scanned_at=1798050000,
+        )
+
+        sel_key = pick_default_selected_device_key(outcome.device_entries, None)
+        self.assertEqual(sel_key, "28de:2300:LHR-TRK01")
+
+        banner = build_safety_banner_model(outcome)
+        self.assertEqual(banner.tone, "safe")
+        self.assertIn("1대", banner.title)
+
+        cards = build_device_card_models(
+            outcome, selected_device_key=sel_key, store=self.store, upstream=upstream
+        )
+        self.assertEqual(len(cards), 2)
+
+        c_trk, c_hmd = cards
+        self.assertTrue(c_trk.selected)
+        self.assertEqual(c_trk.firmware_badge.tone, "success")
+        self.assertIsNotNone(c_trk.update_badge)
+        assert c_trk.update_badge is not None
+        self.assertIn("업데이트 가능", c_trk.update_badge.text)
+        self.assertIsNotNone(c_trk.radio_badge)
+        assert c_trk.radio_badge is not None
+        self.assertIn("Doorman", c_trk.radio_badge.text)
+        self.assertIn("배터리 88%", c_trk.telemetry_text)
+
+        self.assertTrue(c_hmd.locked)
+        self.assertFalse(c_hmd.selectable)
+        self.assertIn("HMD 보호 잠금", c_hmd.lock_badge_text)
+        self.assertEqual(c_hmd.title, "Bigscreen Beyond 2e HMD")
+
+        others = build_other_vr_items(outcome)
+        self.assertEqual(len(others), 1)
+        self.assertEqual(others[0].role_label, "Doorman 동글")
+
+    def test_action_readiness_auto_chained_prep_and_blind_bootloader_stock_guard(self) -> None:
+        # 1) Normal Vive Tracker 3.0 with NO local Borealis build & NO local stock files yet:
+        #    Q3 Option A enables one-click auto-chained preparation for BOTH Borealis and Stock!
+        snap_trk = _make_snapshot(
+            serial="LHR-NEW01", hwid=0x84020109, is_borealis=False, aurora_design=None
+        )
+        verdict_trk = self.store.resolve_installed_status(snap_trk)
+        usb_trk = UsbSteamVrDevice(
+            "28de:2300:LHR-NEW01", VALVE_VID, WATCHMAN_V3_APP_PID, "LHR-NEW01", "Watchman", "Valve",
+            "mock://trk", ((0, "mock://trk"),), "watchman_v3_app",
+        )
+        entry_trk = ScannedDeviceEntry(
+            usb_trk, snap_trk, verdict_trk, None, False, False, True, "", snap_trk.friendly_name
+        )
+        outcome_trk = ScanOutcome(
+            interlock=InterlockReport((usb_trk,), False, (), True, "ready_app", usb_trk, ()),
+            device_entries=(entry_trk,),
+            other_vr_devices=(),
+        )
+        empty_stock = {
+            "vive_tracker_ver3": StockFirmwareSelection("vive_tracker_ver3", None, None, (), (), "incomplete")
+        }
+        rd = evaluate_action_readiness(
+            outcome=outcome_trk,
+            selected_device_key=usb_trk.device_key,
+            bootloader_board_choice="vive_tracker_ver3",
+            store=self.store,
+            steamvr=self.steamvr,
+            stock_cache=empty_stock,
+            upstream=None,
+        )
+        self.assertTrue(rd.borealis_enabled)
+        self.assertTrue(rd.borealis_needs_auto_prepare)
+        self.assertIn("준비 후", rd.borealis_button_text)
+        self.assertTrue(rd.stock_enabled)
+        self.assertTrue(rd.stock_needs_auto_prepare)
+        self.assertIn("다운로드 후", rd.stock_button_text)
+
+        # 2) Unknown Bootloader (`LHR BL`): shows board picker & locks Stock via Blind Bootloader Stock Guard!
+        usb_bl = UsbSteamVrDevice(
+            "28de:2301:mock://bl", VALVE_VID, WATCHMAN_V3_BOOTLOADER_PID, "LHR BL", "Watchman BL", "Valve",
+            "mock://bl", ((0, "mock://bl"),), "watchman_v3_bootloader",
+        )
+        entry_bl = ScannedDeviceEntry(
+            usb_bl, None, None, None, False, False, True, "", "Watchman v3 복구 모드", None
+        )
+        outcome_bl = ScanOutcome(
+            interlock=InterlockReport((usb_bl,), False, (), True, "ready_bootloader", usb_bl, ()),
+            device_entries=(entry_bl,),
+            other_vr_devices=(),
+        )
+        rd_bl = evaluate_action_readiness(
+            outcome=outcome_bl,
+            selected_device_key=usb_bl.device_key,
+            bootloader_board_choice="index_controller",
+            store=self.store,
+            steamvr=self.steamvr,
+            stock_cache=empty_stock,
+            upstream=None,
+        )
+        self.assertTrue(rd_bl.show_bootloader_board_picker)
+        self.assertTrue(rd_bl.borealis_enabled)
+        self.assertFalse(rd_bl.stock_allowed_by_bootloader_guard)
+        self.assertFalse(rd_bl.stock_enabled)
+        self.assertIn("Borealis로 안전 복구", rd_bl.bootloader_guard_note)
+
+    def test_focus_view_states_separate_preparing_vs_flashing_and_percent_mapping(self) -> None:
+        prep = make_preparing_focus_state(
+            headline="1단계: 펌웨어 준비 중",
+            target_summary="HTC VIVE Tracker 3.0 (LHR-1)",
+            will_chain_swap=True,
+        )
+        self.assertEqual(prep.mode, "preparing")
+        self.assertEqual(prep.phase_tone, "info")
+        self.assertFalse(prep.show_usb_warning)
+        self.assertTrue(prep.is_close_locked)
+        self.assertTrue(prep.is_sleep_inhibited)
+
+        flash = make_flashing_focus_state(
+            headline="2단계: 플래싱 진행 중",
+            target_summary="HTC VIVE Tracker 3.0 (LHR-1)",
+        )
+        self.assertEqual(flash.mode, "flashing")
+        self.assertEqual(flash.phase_tone, "warn")
+        self.assertTrue(flash.show_usb_warning)
+        self.assertTrue(flash.is_close_locked)
+
+        done = make_done_focus_state(
+            headline="완료", subtext="검증 통과", target_summary="HTC VIVE Tracker 3.0", can_flash_another=True
+        )
+        self.assertEqual(done.percent, 100)
+        self.assertFalse(done.is_close_locked)
+        self.assertTrue(done.can_flash_another)
+
+        err = make_error_focus_state(
+            headline="오류", error_detail="boom", target_summary="Tracker", was_flashing=True
+        )
+        self.assertFalse(err.is_close_locked)
+        self.assertEqual(err.phase_tone, "danger")
+
+        # Monotonic percent progression across 6 steps + lwu % inside steps 3 and 4
+        p1 = compute_overall_swap_percent(1, 6, None)
+        p3_0 = compute_overall_swap_percent(3, 6, 0)
+        p3_50 = compute_overall_swap_percent(3, 6, 50)
+        p3_100 = compute_overall_swap_percent(3, 6, 100)
+        p4_50 = compute_overall_swap_percent(4, 6, 50)
+        p6 = compute_overall_swap_percent(6, 6, None)
+        self.assertTrue(p1 < p3_0 < p3_50 < p3_100 <= p4_50 < p6 <= 99)
+
+    def test_v2_version_and_modular_gui_files_compile_and_match_spec(self) -> None:
+        self.assertEqual(__version__, "2.0.0")
+        repo_root = Path(__file__).resolve().parents[1]
+        spec_text = (repo_root / "borealis_swapper.spec").read_text(encoding="utf-8")
+        expected_gui_modules = [
+            "src/borealis_swapper/gui/theme.py",
+            "src/borealis_swapper/gui/viewmodels.py",
+            "src/borealis_swapper/gui/windows_platform.py",
+            "src/borealis_swapper/gui/widgets/status_badges.py",
+            "src/borealis_swapper/gui/widgets/device_card.py",
+            "src/borealis_swapper/gui/views/home_view.py",
+            "src/borealis_swapper/gui/views/progress_view.py",
+            "src/borealis_swapper/gui/views/advanced_view.py",
+            "src/borealis_swapper/gui/dialogs/confirm_swap_dialog.py",
+            "src/borealis_swapper/gui/dialogs/update_details_dialog.py",
+            "src/borealis_swapper/gui/main_window.py",
+            "src/borealis_swapper/gui/app.py",
+        ]
+        for rel in expected_gui_modules:
+            fp = repo_root / rel
+            self.assertTrue(fp.is_file(), f"Missing modular GUI file: {rel}")
+            # Parse AST to prove valid Python syntax across every GUI module even without PySide6
+            ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+
+        self.assertIn("borealis_swapper.gui.views.home_view", spec_text)
+        self.assertIn("borealis_swapper.gui.views.progress_view", spec_text)
+        self.assertIn("borealis_swapper.gui.views.advanced_view", spec_text)
+        self.assertTrue(resource_path("assets/borealis_swapper.ico").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

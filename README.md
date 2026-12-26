@@ -16,20 +16,25 @@
    - 최초 1회 ARM 공식 Windows 네이티브 LLVM 툴체인(`ATfE-23.1.0-Windows-x86_64.zip`, SHA-256 검증)을 자동 설치한 뒤, Borealis `Makefile`을 동적으로 파싱해 `clang.exe` 병렬 컴파일 + `llvm-objcopy` + Watchman `.fw` 패키징을 수행합니다.
    - 커밋 타임스탬프 기반 `SOURCE_DATE_EPOCH`를 적용해 재현 가능 빌드(Reproducible Build)를 생성합니다.
 
-2. **엄격한 단일 기기 · 단일 인스턴스 안전 인터락**
+2. **다중 기기 공존 지원 · 선별 스왑 안전 인터락 (Issue #8 원천 차단)**
    - OS 커널 뮤텍스 기반 **단일 인스턴스 잠금**으로 여러 창 동시 실행을 차단해 프로세스 간 USB HID·플래싱·상태 파일 충돌을 원천 방지합니다 (중복 실행 시 기존 창 자동 포커스).
-   - Valve(`0x28DE`), HTC(`0x0BB4`), Bigscreen(`0x35BD`) 등 **모든 SteamVR/Lighthouse USB HID 장치**를 실시간 감시합니다.
-   - 다른 HMD·동글·트래커가 1대라도 함께 꽂혀 있거나 SteamVR(`vrmonitor.exe`, `vrserver.exe`)이 실행 중이면 플래싱 버튼을 강제 잠금합니다.
+   - Watchman 무선 동글(`28DE:2101`/`2102`), Doorman 동글(`6767:0727`), 유선 VR 헤드셋(HMD), 그리고 여러 대의 트래커·컨트롤러를 **모두 꽂아 둔 채로** 원하는 기기 1대를 선택해 안전하게 스왑할 수 있습니다.
+   - `28DE:2300`을 공유하는 유선 HMD(Bigscreen Beyond 2e, Pimax Dream Air 등)는 `stored_conf`의 `device_class == "hmd"` 및 HWID 검증으로 **자동 보호 잠금**되며, 콘솔 간섭 없는 비간섭 경량 스캔만 수행합니다.
+   - **다중 기기 선별 스왑 안전 불변조건 (Fail-Closed)**:
+     - SteamVR(`vrmonitor.exe`, `vrserver.exe`, `vrservice.exe`, `vrwebhelper.exe`), `openhouse-*`, `monado-service`, `doorman-dongle-manager` 등 경합 프로세스 실행 시 또는 프로세스 조회 실패 시 플래싱을 강제 차단합니다.
+     - 정상 기기 스왑 시작 시 이미 `Bootloader(28DE:2301)` 기기가 1대라도 존재하면 차단하고, 선택한 기기의 HID 제어 경로에만 직접 부트로더 전환(`R_COMMAND=2`)을 전송합니다 (다중 `28DE:2300` 공존 시 시리얼 없는 `-bw3` 절대 금지).
+     - `-mw3 --via-bootloader` 실행 직전 PC 전체 `28DE:2301`이 **정확히 1대뿐**이며 고유 시리얼 일치 또는 **차분 토폴로지 증명**(대상 소실 + 비대상 `2300` 전원 유지)이 성립할 때만 플래싱을 진행합니다.
    - `R_VERSION (0x05)` HWID로 **Vive Tracker 3.0 (`0x840201xx`)** 과 **Valve Index Controller (`0x1108~0x110F`, 좌/우손)** 를 자동 식별해 잘못된 보드/FPGA 파일(`CB132` vs `BG121`) 플래싱을 원천 차단합니다.
 
-3. **설치된 펌웨어 상태 확인 & 해시(CRC-32) 버전 검증**
-   - USB HID 콘솔(`info`, `flash_info`, `schedule beams`, `battery`)과 부팅 로그를 읽어 **Borealis vs 순정**, **Aurora FPGA 적용 여부(`FPGA: Borealis design 2`)**, **무선 라디오 펌웨어(순정 Valve/HTC Watchman vs `openhouse` Doorman `0x6A0000xx`)**, **온플래시 `application` / `ice40_image` CRC-32**를 검증합니다.
-   - `application` 파티션의 CRC-32는 로컬 빌드 `firmware.bin` CRC-32와 1:1 매칭되어 정확한 Git 커밋 버전까지 표시합니다.
+3. **소비자 친화적 카드 UI · 포커스 진행 화면 & 엔지니어용 고급 진단 분리**
+   - **홈 화면**: 연결된 기기별 카드에서 **기기명 · 시리얼 · 현재 펌웨어 상태(Borealis+Aurora / 업데이트 여부 / 순정 / Bootloader) · 라디오 상태(Doorman/순정 유지) · 배터리/절전**을 한눈에 확인하고, 원하는 카드를 골라 **`Borealis 절전 펌웨어 적용`** 또는 **`순정 SteamVR로 되돌리기`** 버튼으로 바로 진행할 수 있습니다.
+   - 펌웨어가 아직 준비되지 않았더라도 클릭 한 번으로 **펌웨어 준비 중(아직 기기에 기록하지 않음)** → **플래싱 진행 중(USB 분리 금지 · 실시간 `%` 진행률)** 포커스 화면으로 자연스럽게 이어지며, 완료 후 **`다른 기기 이어서 스왑`** 버튼으로 다음 트래커를 즉시 진행할 수 있습니다.
+   - **고급 · 진단 화면**: `HWID`, 온플래시 `application` / `ice40_image` CRC-32, Git 커밋 변경 내역, SteamVR 경로 지정, 수동 `.fw` 파일 선택, 캘리브레이션 수동 백업, 상세 콘솔 로그 등 모든 엔지니어링 기능을 그대로 제공합니다.
 
 4. **순정 ↔ Borealis+Aurora 원클릭 안전 스왑 (Fail-Closed)**
    - Windows 레지스트리 및 `libraryfolders.vdf`에서 SteamVR 설치 경로, `lighthouse_watchman_update.exe`, 순정 `.fw` 파일을 자동 탐색하며, **SAMG55 Cortex-M4 벡터 테이블 · 단일 푸터 · 보드별 명시 매칭 · FPGA 패키지(`CB132` vs `BG121`)** 를 엄격 검증합니다.
-   - SteamVR에 순정 `.fw`가 포함되지 않은 기기(예: **Vive Tracker 3.0**)를 위해 GUI 내 **`순정 펌웨어 다운로드 (Nyabsi 덤프)`** 버튼을 제공합니다. Borealis 공식 Wiki에 안내된 [Nyabsi/lighthouse_flash_dumps](https://github.com/Nyabsi/lighthouse_flash_dumps)의 **고정 커밋 SHA 및 파일별 SHA-256 검증 + 구조 이중 검증**을 거쳐 `stock-firmware/`에 캐시하며, 수동 `.fw` 선택도 그대로 지원합니다.
-   - 스왑 전 트래커 고유 캘리브레이션(`stored_conf`)을 `backups/` 폴더에 **필수 원자적 백업**(실패 시 플래싱 중단)하고, 스왑 후 무결성 유지 여부를 재검증합니다.
+   - SteamVR에 순정 `.fw`가 포함되지 않은 기기(예: **Vive Tracker 3.0**)를 위해 [Nyabsi/lighthouse_flash_dumps](https://github.com/Nyabsi/lighthouse_flash_dumps)의 **고정 커밋 SHA 및 파일별 SHA-256 검증 + 구조 이중 검증**을 거친 원클릭 순정 펌웨어 다운로드를 지원하며, 수동 `.fw` 선택도 그대로 유지합니다.
+   - 스왑 전 트래커 고유 캘리브레이션(`stored_conf`)을 스트림 재시도(`0x10`→`0x11`)와 함께 `backups/` 폴더에 **필수 원자적 백업**(실패 시 플래싱 중단)하고, 스왑 후 무결성 유지 여부를 재검증합니다.
    - **방향별 안전 2단계 순서**:
      - **Borealis 적용**: `Borealis Application 선행 → 정상 부팅/HWID/CRC-32 검증 → Aurora iCE40` (부트로더 복구에서 기종을 오선택해도 Borealis의 `BOARD_ACCEPTS()`가 핀·FPGA 구동 전 부트로더로 안전 복귀해 잘못된 FPGA 플래싱을 원천 차단)
      - **순정 롤백**: `Stock iCE40 선행 → HWID 검증 → Stock Application → 사후 CRC-32 & 캘리브레이션 검증` (미확인 Bootloader 기기의 맹목적 순정 롤백 차단)
@@ -72,5 +77,5 @@ pyinstaller --clean --noconfirm borealis_swapper.spec
 * **Valve SteamVR** — Watchman v3 플래싱 도구(`lighthouse_watchman_update`).
 
 ## 주의사항 & 라이선스
-* 본 도구는 하드웨어 펌웨어 플래싱을 수행합니다. 사용 전 안내되는 단일 기기 연결 및 캘리브레이션 백업 절차를 반드시 확인하세요. 모든 하드웨어 플래싱에 따른 책임은 사용자 본인에게 있습니다.
+* 본 도구는 하드웨어 펌웨어 플래싱을 수행합니다. 사용 전 안내되는 대상 기기 확인, 안전 인터락 상태, 캘리브레이션 자동 백업 절차를 반드시 확인하세요. 모든 하드웨어 플래싱에 따른 책임은 사용자 본인에게 있습니다.
 * 라이선스: [MPL-2.0](LICENSE)

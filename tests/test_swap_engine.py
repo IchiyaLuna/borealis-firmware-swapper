@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
@@ -14,7 +15,14 @@ from borealis_swapper.core.device_db import classify_hwid
 from borealis_swapper.core.fw_format import crc32_u32, inspect_fw_file, pack_application_fw
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.steamvr_locator import SteamVrInstallation
-from borealis_swapper.core.swap_engine import SwapEngine, SwapError, SwapPlan
+from borealis_swapper.core.swap_engine import (
+    BOOTLOADER_PNP_SETTLE_S,
+    SwapEngine,
+    SwapError,
+    SwapPlan,
+    _default_lwu_runner_streaming,
+    parse_lwu_progress_percent,
+)
 from borealis_swapper.core.usb_scanner import (
     VALVE_VID,
     WATCHMAN_V3_APP_PID,
@@ -51,7 +59,8 @@ class _MockDeviceState:
         self.aurora_design = aurora_design
         self.radio_version = radio_version
         self.steamvr_running = False
-        self.extra_device = False
+        self.extra_device = False  # Adds a non-Watchman Bigscreen Beyond HMD (coexistence allowed)
+        self.extra_bootloader = False  # Adds a coexisting 28DE:2301 Bootloader (blocked by Invariant 1/3)
         self.flashed_targets: list[tuple[str, Path]] = []
 
     def interlock(self) -> InterlockReport:
@@ -68,28 +77,48 @@ class _MockDeviceState:
             interface_paths=((0, "mock://dev0"),),
             kind=kind,
         )
-        devices = (dev,)
+        devices: list[UsbSteamVrDevice] = [dev]
         if self.extra_device:
-            other = UsbSteamVrDevice(
-                device_key="35bd:0101:BSB",
-                vid=0x35BD,
-                pid=0x0101,
-                serial="BSB",
-                product_string="Bigscreen Beyond",
-                manufacturer_string="Bigscreen",
-                primary_path="mock://hmd",
-                interface_paths=((0, "mock://hmd"),),
-                kind="other_steamvr",
+            devices.append(
+                UsbSteamVrDevice(
+                    device_key="35bd:0101:BSB",
+                    vid=0x35BD,
+                    pid=0x0101,
+                    serial="BSB",
+                    product_string="Bigscreen Beyond",
+                    manufacturer_string="Bigscreen",
+                    primary_path="mock://hmd",
+                    interface_paths=((0, "mock://hmd"),),
+                    kind="other_steamvr",
+                )
             )
-            devices = (dev, other)
-        safe = (len(devices) == 1) and not self.steamvr_running
+        if self.extra_bootloader:
+            devices.append(
+                UsbSteamVrDevice(
+                    device_key="28de:2301:mock://other_bl",
+                    vid=VALVE_VID,
+                    pid=WATCHMAN_V3_BOOTLOADER_PID,
+                    serial="LHR BL",
+                    product_string="Watchman Bootloader",
+                    manufacturer_string="Valve",
+                    primary_path="mock://other_bl",
+                    interface_paths=((0, "mock://other_bl"),),
+                    kind="watchman_v3_bootloader",
+                )
+            )
+        bl_count = sum(1 for d in devices if d.kind == "watchman_v3_bootloader")
+        safe = (not self.steamvr_running) and (bl_count <= 1)
         return InterlockReport(
-            devices=devices,
+            devices=tuple(devices),
             steamvr_running=self.steamvr_running,
             steamvr_processes=("vrmonitor.exe",) if self.steamvr_running else (),
             safe_for_flash=safe,
-            safe_mode=self.mode if safe else "blocked",
-            target_device=dev if safe else None,
+            safe_mode=(
+                "blocked"
+                if not safe
+                else ("ready_multi" if self.extra_bootloader else self.mode)
+            ),
+            target_device=None if (not safe or self.extra_bootloader) else dev,
             block_reasons=() if safe else ("blocked",),
         )
 
@@ -292,13 +321,42 @@ class TestSwapEngine(unittest.TestCase):
                 log=lambda _m: None,
             )
 
-        # Extra HMD connected -> interlock blocks before flashing
-        state.extra_device = True
+        # Pre-existing Bootloader (28DE:2301) coexisting with normal app -> Invariant 1 blocks!
+        state.extra_bootloader = True
+        with self.assertRaisesRegex(SwapError, "안전 인터락 차단"):
+            engine.execute_swap(
+                SwapPlan(
+                    "borealis",
+                    "vive_tracker_ver3",
+                    self.aurora_v3_fw,
+                    self.borealis_app_fw,
+                    target_device_key=f"28de:2300:{state.serial}",
+                ),
+                log=lambda _m: None,
+            )
+
+        # Untargeted swap when multiple Watchman v3 devices coexist -> blocked!
         with self.assertRaisesRegex(SwapError, "안전 인터락 차단"):
             engine.execute_swap(
                 SwapPlan("borealis", "vive_tracker_ver3", self.aurora_v3_fw, self.borealis_app_fw),
                 log=lambda _m: None,
             )
+        state.extra_bootloader = False
+
+        # Non-Watchman HMD (35BD:0101) coexisting -> ALLOWED in v2.0.0!
+        state.extra_device = True
+        res = engine.execute_swap(
+            SwapPlan(
+                "borealis",
+                "vive_tracker_ver3",
+                self.aurora_v3_fw,
+                self.borealis_app_fw,
+                commit_sha="e512bd05a46f8afe37b7b5abf053f6bde6e31f8d",
+                aurora_tag="v0.0.1-fpga",
+            ),
+            log=lambda _m: None,
+        )
+        self.assertTrue(res.success)
 
     def test_recovers_from_post_reboot_mi00_delay_and_transient_hid_0x05_read_error(self) -> None:
         state = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
@@ -420,6 +478,460 @@ class TestSwapEngine(unittest.TestCase):
         saved_dev = self.store.data["devices"][state.serial]
         self.assertEqual(saved_dev["last_radio_kind"], "doorman")
         self.assertEqual(saved_dev["last_radio_version"], "0x6A00003F")
+
+    def test_set_0x16_error_after_instant_reboot_detects_bootloader_and_skips_bw3(self) -> None:
+        state = _MockDeviceState(
+            hwid=0x84020109,
+            app_crc=crc32_u32(self.stock_raw),
+            is_borealis=False,
+            aurora_design=None,
+            radio_version=0x6A00003F,
+        )
+        lwu_cmds: list[list[str]] = []
+
+        class _InstantRebootErrorClient(_MockWatchmanClient):
+            def restart(self, bootloader: bool = False, *, report_size: int | None = None) -> None:
+                # Device immediately reboots into 28DE:2301 AND Windows HidD_SetFeature returns -1 (0x1F)
+                state.mode = "ready_bootloader"
+                raise WatchmanHidError("HID SET 0x16 전송 실패: send_feature_report(0x16, 65B) failed: Win32 0x1F")
+
+        def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            lwu_cmds.append(list(cmd))
+            if "-bw3" in cmd:
+                raise AssertionError("-bw3 MUST NOT be called when 0x16 already transitioned to 2301!")
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=application" in cmd:
+                state.app_crc = info.raw_crc32 or 0
+                state.is_borealis = info.is_borealis_app
+            elif "--target=ice40" in cmd:
+                state.aurora_design = info.aurora_design if info.is_aurora else None
+            state.mode = "ready_app"
+            return 0, "Updating... 25%\nUpdating... 100%\nSuccessfully updated firmware"
+
+        percents: list[int] = []
+        logs: list[str] = []
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=state.interlock,
+            client_factory=lambda _p, _s: _InstantRebootErrorClient(state),  # type: ignore[arg-type,return-value]
+            lwu_runner=lwu_runner,
+            sleep_fn=lambda _s: None,
+            platform_name="nt",
+        )
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+                commit_sha="e512bd05a46f8afe37b7b5abf053f6bde6e31f8d",
+                aurora_tag="v0.0.1-fpga",
+            ),
+            log=logs.append,
+            lwu_progress_cb=lambda pct, _line: percents.append(pct),
+        )
+        self.assertTrue(res.success)
+        self.assertFalse(any("-bw3" in c for c in lwu_cmds))
+        self.assertTrue(any("`-bw3` 대체를 생략" in m for m in logs))
+        self.assertEqual(percents, [25, 100, 25, 100])
+
+    def test_enter_bootloader_iterates_mi00_candidates_and_64b_fallback(self) -> None:
+        state = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        attempts: list[tuple[str, int | None]] = []
+
+        def multi_col_interlock() -> InterlockReport:
+            rep = state.interlock()
+            if rep.safe_mode == "ready_app" and rep.target_device is not None:
+                dev = UsbSteamVrDevice(
+                    device_key=rep.target_device.device_key,
+                    vid=VALVE_VID,
+                    pid=WATCHMAN_V3_APP_PID,
+                    serial=state.serial,
+                    product_string="Watchman",
+                    manufacturer_string="Valve",
+                    primary_path="mock://mi00_col01",
+                    interface_paths=(
+                        (0, "mock://mi00_col01"),
+                        (0, "mock://mi00_col02"),
+                        (1, "mock://mi01"),
+                    ),
+                    kind="watchman_v3_app",
+                )
+                return InterlockReport(
+                    devices=(dev,),
+                    steamvr_running=False,
+                    steamvr_processes=(),
+                    safe_for_flash=True,
+                    safe_mode="ready_app",
+                    target_device=dev,
+                    block_reasons=(),
+                )
+            return rep
+
+        class _MultiCandidateClient(_MockWatchmanClient):
+            def __init__(self, path: str) -> None:
+                super().__init__(state)
+                self.path = path
+
+            def restart(self, bootloader: bool = False, *, report_size: int | None = None) -> None:
+                attempts.append((self.path, report_size))
+                if self.path == "mock://mi00_col02" and report_size == 64:
+                    state.mode = "ready_bootloader"
+                    return
+                raise WatchmanHidError("invalid buffer size")
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=multi_col_interlock,
+            client_factory=lambda path, _s: _MultiCandidateClient(path),  # type: ignore[arg-type,return-value]
+            lwu_runner=lambda cmd, _env: (1, "should not run -bw3") if "-bw3" in cmd else (0, "OK"),
+            sleep_fn=lambda _s: None,
+            platform_name="nt",
+        )
+        rep = multi_col_interlock()
+        assert rep.target_device is not None
+        bl_rep, _baseline = engine._enter_bootloader(rep.target_device, rep, log=lambda _m: None)
+        self.assertEqual(len(bl_rep.bootloader_devices), 1)
+        self.assertEqual(
+            attempts,
+            [
+                ("mock://mi00_col01", None),
+                ("mock://mi00_col01", 64),
+                ("mock://mi00_col02", None),
+                ("mock://mi00_col02", 64),
+            ],
+        )
+
+    def test_bootloader_pnp_settle_wait_runs_before_mw3(self) -> None:
+        state = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        events: list[tuple[str, object]] = []
+
+        def fake_sleep(sec: float) -> None:
+            events.append(("sleep", sec))
+
+        def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            events.append(("lwu", cmd[1] if len(cmd) > 1 else ""))
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=application" in cmd:
+                state.app_crc = info.raw_crc32 or 0
+                state.is_borealis = info.is_borealis_app
+            elif "--target=ice40" in cmd:
+                state.aurora_design = info.aurora_design if info.is_aurora else None
+            state.mode = "ready_app"
+            return 0, "Successfully updated firmware"
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=state.interlock,
+            client_factory=lambda _p, _s: _MockWatchmanClient(state),  # type: ignore[arg-type,return-value]
+            lwu_runner=lwu_runner,
+            sleep_fn=fake_sleep,
+        )
+        engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+            ),
+            log=lambda _m: None,
+        )
+        lwu_indices = [idx for idx, ev in enumerate(events) if ev == ("lwu", "-mw3")]
+        self.assertEqual(len(lwu_indices), 2)
+        for idx in lwu_indices:
+            self.assertGreater(idx, 0)
+            prev_kind, prev_val = events[idx - 1]
+            self.assertEqual(prev_kind, "sleep")
+            self.assertGreaterEqual(float(prev_val), BOOTLOADER_PNP_SETTLE_S)
+
+    def test_lwu_streaming_sets_cwd_parses_percent_and_enforces_timeout(self) -> None:
+        self.assertEqual(parse_lwu_progress_percent("Flashing firmware: 42%"), 42)
+        self.assertEqual(parse_lwu_progress_percent("Writing 99.8%"), 99)
+        self.assertEqual(parse_lwu_progress_percent("150%"), 100)
+        self.assertIsNone(parse_lwu_progress_percent("No percentage here"))
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td).resolve()
+            script = (
+                "import os, sys; "
+                "sys.stdout.write('CWD=' + os.getcwd() + '\\n'); "
+                "sys.stdout.write('Writing 10%\\rWriting 55%\\rWriting 100%\\n'); "
+                "sys.stdout.flush()"
+            )
+            streamed: list[str] = []
+            rc, out = _default_lwu_runner_streaming(
+                [sys.executable, "-c", script],
+                {},
+                cwd=work_dir,
+                on_line=streamed.append,
+                timeout_s=10.0,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn(f"CWD={work_dir}", out)
+            pcts = [p for p in (parse_lwu_progress_percent(line) for line in streamed) if p is not None]
+            self.assertEqual(pcts, [10, 55, 100])
+
+            with self.assertRaisesRegex(SwapError, "시간 초과"):
+                _default_lwu_runner_streaming(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    {},
+                    cwd=work_dir,
+                    timeout_s=0.3,
+                )
+
+    def test_multi_device_selective_swap_with_lhr_bl_differential_topology_proof(self) -> None:
+        """Swaps ONLY selected tracker while 2nd tracker, Index Controller, wired 2300 HMD & dongles stay plugged."""
+        target = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        target.serial = "LHR-TRK001"
+        bystander_trk = _MockDeviceState(0x84020109, crc32_u32(self.stock_raw), False, None)
+        bystander_trk.serial = "LHR-TRK002"
+        bystander_idx = _MockDeviceState(0x110F0109, 0x22222222, False, None)
+        bystander_idx.serial = "LHR-IDX003"
+        bystander_hmd_dev = UsbSteamVrDevice(
+            device_key="28de:2300:LHR-BSB2E",
+            vid=VALVE_VID,
+            pid=WATCHMAN_V3_APP_PID,
+            serial="LHR-BSB2E",
+            product_string="Bigscreen Beyond 2e",
+            manufacturer_string="Bigscreen",
+            primary_path="mock://hmd_2300",
+            interface_paths=((0, "mock://hmd_2300"),),
+            kind="watchman_v3_app",
+        )
+        dongle_dev = UsbSteamVrDevice(
+            device_key="6767:0727:DOORMAN1",
+            vid=0x6767,
+            pid=0x0727,
+            serial="DOORMAN1",
+            product_string="Doorman Dongle",
+            manufacturer_string="openhouse",
+            primary_path="mock://doorman",
+            interface_paths=((0, "mock://doorman"),),
+            kind="other_steamvr",
+        )
+
+        # Track whether target's reboot is briefly delayed while bystanders sit in ready_app
+        reboot_delay = {"polls": 0}
+        opened_paths: list[str] = []
+
+        def bus_interlock() -> InterlockReport:
+            devs: list[UsbSteamVrDevice] = [bystander_hmd_dev, dongle_dev]
+            for st, path in ((bystander_trk, "mock://trk2"), (bystander_idx, "mock://idx3")):
+                devs.append(
+                    UsbSteamVrDevice(
+                        device_key=f"28de:2300:{st.serial}",
+                        vid=VALVE_VID,
+                        pid=WATCHMAN_V3_APP_PID,
+                        serial=st.serial,
+                        product_string="Watchman",
+                        manufacturer_string="Valve",
+                        primary_path=path,
+                        interface_paths=((0, path),),
+                        kind="watchman_v3_app",
+                    )
+                )
+            if target.mode == "ready_bootloader":
+                # Simulate real Watchman bootloader reporting non-unique placeholder serial "LHR BL"
+                devs.append(
+                    UsbSteamVrDevice(
+                        device_key="28de:2301:mock://bl_target",
+                        vid=VALVE_VID,
+                        pid=WATCHMAN_V3_BOOTLOADER_PID,
+                        serial="LHR BL",
+                        product_string="Watchman Bootloader",
+                        manufacturer_string="Valve",
+                        primary_path="mock://bl_target",
+                        interface_paths=((0, "mock://bl_target"),),
+                        kind="watchman_v3_bootloader",
+                    )
+                )
+            elif reboot_delay["polls"] > 0:
+                # Target is mid-reboot (absent from bus) while bystanders remain in 2300!
+                reboot_delay["polls"] -= 1
+            else:
+                devs.append(
+                    UsbSteamVrDevice(
+                        device_key=f"28de:2300:{target.serial}",
+                        vid=VALVE_VID,
+                        pid=WATCHMAN_V3_APP_PID,
+                        serial=target.serial,
+                        product_string="Watchman",
+                        manufacturer_string="Valve",
+                        primary_path="mock://trk1",
+                        interface_paths=((0, "mock://trk1"),),
+                        kind="watchman_v3_app",
+                    )
+                )
+            return InterlockReport(
+                devices=tuple(devs),
+                steamvr_running=False,
+                steamvr_processes=(),
+                safe_for_flash=True,
+                safe_mode="ready_multi",
+                target_device=None,
+                block_reasons=(),
+            )
+
+        def client_factory(path: str, _serial: str) -> _MockWatchmanClient:
+            opened_paths.append(path)
+            if path != "mock://trk1":
+                raise AssertionError(f"MUST ONLY open selected target path, got {path}!")
+            return _MockWatchmanClient(target)
+
+        def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=application" in cmd:
+                target.flashed_targets.append(("application", fw_path))
+                target.app_crc = info.raw_crc32 or 0
+                target.is_borealis = info.is_borealis_app
+            elif "--target=ice40" in cmd:
+                target.flashed_targets.append(("ice40", fw_path))
+                target.aurora_design = info.aurora_design if info.is_aurora else None
+            target.mode = "ready_app"
+            # Delay target's reappearance by 2 polls to prove bystanders in 2300 are NEVER mistaken!
+            reboot_delay["polls"] = 2
+            return 0, "Successfully updated firmware"
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=bus_interlock,
+            client_factory=client_factory,  # type: ignore[arg-type]
+            lwu_runner=lwu_runner,
+            sleep_fn=lambda _s: None,
+        )
+
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+                commit_sha="e512bd05a46f8afe37b7b5abf053f6bde6e31f8d",
+                aurora_tag="v0.0.1-fpga",
+                target_device_key="28de:2300:LHR-TRK001",
+                target_serial="LHR-TRK001",
+                target_hid_path="mock://trk1",
+            ),
+            log=lambda _m: None,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(res.serial, "LHR-TRK001")
+        self.assertEqual(res.verdict.mode, "borealis_aurora")
+        self.assertEqual(reboot_delay["polls"], 0)
+        self.assertTrue(all(p == "mock://trk1" for p in opened_paths))
+        self.assertFalse(bystander_trk.is_borealis)
+        self.assertFalse(bystander_idx.is_borealis)
+
+    def test_bootloader_recovery_from_lhr_bl_with_coexisting_2300_identifies_new_device(self) -> None:
+        """Recovers an LHR BL bootloader device while another 28DE:2300 tracker stays connected."""
+        recovering = _MockDeviceState(0x84020109, 0, False, None)
+        recovering.serial = "LHR-RECOV99"
+        recovering.mode = "ready_bootloader"
+
+        bystander = UsbSteamVrDevice(
+            device_key="28de:2300:LHR-BYSTND1",
+            vid=VALVE_VID,
+            pid=WATCHMAN_V3_APP_PID,
+            serial="LHR-BYSTND1",
+            product_string="Watchman",
+            manufacturer_string="Valve",
+            primary_path="mock://bystander",
+            interface_paths=((0, "mock://bystander"),),
+            kind="watchman_v3_app",
+        )
+
+        def bus_interlock() -> InterlockReport:
+            devs = [bystander]
+            if recovering.mode == "ready_bootloader":
+                devs.append(
+                    UsbSteamVrDevice(
+                        device_key="28de:2301:mock://bl_recov",
+                        vid=VALVE_VID,
+                        pid=WATCHMAN_V3_BOOTLOADER_PID,
+                        serial="LHR BL",
+                        product_string="Watchman Bootloader",
+                        manufacturer_string="Valve",
+                        primary_path="mock://bl_recov",
+                        interface_paths=((0, "mock://bl_recov"),),
+                        kind="watchman_v3_bootloader",
+                    )
+                )
+            else:
+                devs.append(
+                    UsbSteamVrDevice(
+                        device_key=f"28de:2300:{recovering.serial}",
+                        vid=VALVE_VID,
+                        pid=WATCHMAN_V3_APP_PID,
+                        serial=recovering.serial,
+                        product_string="Watchman",
+                        manufacturer_string="Valve",
+                        primary_path="mock://recov_app",
+                        interface_paths=((0, "mock://recov_app"),),
+                        kind="watchman_v3_app",
+                    )
+                )
+            return InterlockReport(
+                devices=tuple(devs),
+                steamvr_running=False,
+                steamvr_processes=(),
+                safe_for_flash=True,
+                safe_mode="ready_multi",
+                target_device=None,
+                block_reasons=(),
+            )
+
+        def client_factory(path: str, _serial: str) -> _MockWatchmanClient:
+            if path != "mock://recov_app":
+                raise AssertionError(f"Opened wrong device during recovery: {path}")
+            return _MockWatchmanClient(recovering)
+
+        def lwu_runner(cmd: list[str], _env: dict[str, str]) -> tuple[int, str]:
+            fw_path = Path(cmd[-1])
+            info = inspect_fw_file(fw_path)
+            if "--target=application" in cmd:
+                recovering.app_crc = info.raw_crc32 or 0
+                recovering.is_borealis = info.is_borealis_app
+            elif "--target=ice40" in cmd:
+                recovering.aurora_design = info.aurora_design if info.is_aurora else None
+            recovering.mode = "ready_app"
+            return 0, "Successfully updated firmware"
+
+        engine = SwapEngine(
+            paths=self.paths,
+            store=self.store,
+            steamvr=self.steamvr,
+            interlock_fn=bus_interlock,
+            client_factory=client_factory,  # type: ignore[arg-type]
+            lwu_runner=lwu_runner,
+            sleep_fn=lambda _s: None,
+        )
+        res = engine.execute_swap(
+            SwapPlan(
+                target_mode="borealis",
+                board_type="vive_tracker_ver3",
+                ice40_fw_path=self.aurora_v3_fw,
+                app_fw_path=self.borealis_app_fw,
+                commit_sha="e512bd05a46f8afe37b7b5abf053f6bde6e31f8d",
+                aurora_tag="v0.0.1-fpga",
+                allow_bootloader_entry=True,
+                target_device_key="28de:2301:mock://bl_recov",
+            ),
+            log=lambda _m: None,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(res.serial, "LHR-RECOV99")
+        self.assertEqual(res.verdict.mode, "borealis_aurora")
 
 
 if __name__ == "__main__":
