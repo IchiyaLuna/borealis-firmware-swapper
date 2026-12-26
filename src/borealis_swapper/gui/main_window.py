@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFont, QIcon
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -31,6 +35,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -38,14 +44,27 @@ from PySide6.QtWidgets import (
 from borealis_swapper import __version__
 from borealis_swapper.config import (
     APP_DISPLAY_NAME,
+    APP_RELEASES_URL,
+    BOREALIS_BRANCH,
+    BOREALIS_REPO_URL,
     STOCK_DUMP_SPECS,
     AppPaths,
     default_app_paths,
     resource_path,
 )
+from borealis_swapper.core.app_updater import (
+    AppUpdateError,
+    AppUpdateStatus,
+    StagedAppUpdate,
+    launch_windows_self_update,
+)
 from borealis_swapper.core.device_db import ALL_PROFILES, POC_PROFILES
 from borealis_swapper.core.fw_format import TARGET_APPLICATION, TARGET_ICE40, inspect_fw_file
-from borealis_swapper.core.github_sync import StockDumpSyncResult
+from borealis_swapper.core.github_sync import (
+    StockDumpSyncResult,
+    UpstreamUpdateStatus,
+    format_iso_date_short,
+)
 from borealis_swapper.core.state_store import StateStore
 from borealis_swapper.core.steamvr_locator import (
     SteamVrInstallation,
@@ -62,13 +81,278 @@ from borealis_swapper.core.swap_engine import (
 from borealis_swapper.core.usb_scanner import is_unique_serial
 from borealis_swapper.core.watchman_hid import WatchmanClient, WatchmanHidError
 from borealis_swapper.gui.workers import (
+    AppUpdateDownloadWorker,
     DeviceScanWorker,
     ScanOutcome,
     StockDownloadWorker,
     SyncAndBuildOutcome,
     SyncAndBuildWorker,
     SwapWorker,
+    UpdateCheckOutcome,
+    UpdateCheckWorker,
 )
+
+
+def _open_https_url(url: str) -> None:
+    """Safely open an external HTTPS link in the user's default browser."""
+    if url and url.startswith("https://"):
+        QDesktopServices.openUrl(QUrl(url))
+
+
+def _format_bytes_human(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "-"
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def _render_upstream_changelog_html(
+    upstream: UpstreamUpdateStatus | None,
+    local_source: dict,
+    local_aurora: dict,
+) -> str:
+    """Build sanitized HTML summary of Nyabsi/Borealis commits & Aurora FPGA release status."""
+    parts: list[str] = [
+        "<style>"
+        "body { color: #dce5f4; font-family: 'Malgun Gothic', 'Segoe UI', sans-serif; font-size: 9.5pt; }"
+        "h3 { color: #ffffff; margin: 4px 0 8px 0; }"
+        "a { color: #7dd3fc; text-decoration: none; }"
+        ".meta { background: #141c29; border: 1px solid #26334a; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; }"
+        ".commit { border-bottom: 1px solid #222c3d; padding: 6px 0; }"
+        ".sha { font-family: Consolas, Monospace; color: #93c5fd; font-weight: bold; }"
+        ".date { color: #8f9fb8; font-size: 8.5pt; }"
+        ".msg { color: #edf2fc; margin-top: 2px; }"
+        "</style>"
+    ]
+
+    local_sha = str(local_source.get("short_sha") or "미동기화")
+    local_aur_tag = str(local_aurora.get("tag_name") or "미다운로드")
+
+    if upstream is None:
+        parts.append("<h3>원본 Borealis / Aurora 업데이트 정보</h3>")
+        parts.append(
+            "<div class='meta'>"
+            f"<b>로컬 Borealis 소스:</b> {html.escape(local_sha)}<br>"
+            f"<b>로컬 Aurora FPGA:</b> {html.escape(local_aur_tag)}<br>"
+            "<span class='date'>상단의 '업데이트 확인' 버튼을 누르면 GitHub master 최신 커밋과 비교합니다.</span>"
+            "</div>"
+        )
+        return "".join(parts)
+
+    rc = upstream.remote_commit
+    if upstream.compare_status == "up_to_date":
+        status_txt = "✅ 로컬 소스가 GitHub master 최신 커밋과 일치합니다."
+    elif upstream.compare_status == "not_synced":
+        status_txt = "ℹ️ 아직 로컬에 Borealis 소스가 동기화되지 않았습니다."
+    elif upstream.compare_status == "diverged":
+        status_txt = f"⚠️ 로컬 커밋({html.escape(local_sha)})이 원격 master와 분기되었습니다."
+    elif upstream.ahead_by is not None and upstream.ahead_by > 0:
+        status_txt = f"🔔 GitHub master에 새 커밋 <b>{upstream.ahead_by}개</b>가 올라왔습니다."
+    else:
+        status_txt = "🔔 GitHub master에 새 커밋이 있습니다."
+
+    if upstream.remote_aurora:
+        aur_line = (
+            f"{html.escape(local_aur_tag)} → 최신 <b>{html.escape(upstream.remote_aurora.tag_name)}</b> "
+            f"({'업데이트 있음' if upstream.aurora_update_available else '최신 일치'})"
+        )
+    elif upstream.aurora_error:
+        aur_line = f"{html.escape(local_aur_tag)} (원격 조회 오류: {html.escape(upstream.aurora_error)})"
+    else:
+        aur_line = html.escape(local_aur_tag)
+
+    parts.append("<h3>Nyabsi/Borealis 원본 추적 요약</h3>")
+    parts.append(
+        "<div class='meta'>"
+        f"{status_txt}<br>"
+        f"<b>로컬 커밋:</b> <code>{html.escape(local_sha)}</code> &nbsp;|&nbsp; "
+        f"<b>GitHub {html.escape(BOREALIS_BRANCH)} 최신:</b> "
+        f"<a href='{html.escape(upstream.compare_url)}'><code>{html.escape(rc.short_sha)}</code></a> "
+        f"<span class='date'>({html.escape(format_iso_date_short(rc.date_iso))})</span><br>"
+        f"<b>Aurora FPGA:</b> {aur_line}"
+        "</div>"
+    )
+
+    heading = (
+        "미적용 신규 커밋 목록"
+        if upstream.source_update_available and upstream.local_commit_sha
+        else f"GitHub {BOREALIS_BRANCH} 최근 커밋 목록"
+    )
+    parts.append(f"<h3>{html.escape(heading)}</h3>")
+    if not upstream.recent_commits:
+        parts.append("<p class='date'>표시할 커밋 내역이 없습니다.</p>")
+    else:
+        for c in upstream.recent_commits:
+            href = c.html_url if c.html_url.startswith("https://") else BOREALIS_REPO_URL
+            author_str = f" · {html.escape(c.author)}" if c.author else ""
+            parts.append(
+                "<div class='commit'>"
+                f"<a class='sha' href='{html.escape(href)}'>{html.escape(c.short_sha)}</a> "
+                f"<span class='date'>{html.escape(format_iso_date_short(c.date_iso))}{author_str}</span>"
+                f"<div class='msg'>{html.escape(c.message or '(커밋 메시지 없음)')}</div>"
+                "</div>"
+            )
+    return "".join(parts)
+
+
+def _render_app_release_html(app_status: AppUpdateStatus | None) -> str:
+    """Build sanitized HTML view of the BorealisSwapper release status and notes."""
+    parts: list[str] = [
+        "<style>"
+        "body { color: #dce5f4; font-family: 'Malgun Gothic', 'Segoe UI', sans-serif; font-size: 9.5pt; }"
+        "h3 { color: #ffffff; margin: 4px 0 8px 0; }"
+        "a { color: #7dd3fc; text-decoration: none; }"
+        ".meta { background: #141c29; border: 1px solid #26334a; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; }"
+        ".notes { background: #0c1017; border: 1px solid #243044; border-radius: 6px; padding: 10px; white-space: pre-wrap; font-family: 'Malgun Gothic', Consolas, sans-serif; line-height: 1.45; }"
+        ".warn { color: #fcd34d; }"
+        ".ok { color: #6ee7b7; }"
+        "</style>"
+    ]
+
+    if app_status is None:
+        parts.append("<h3>Borealis Firmware Swapper 업데이트</h3>")
+        parts.append(
+            "<div class='meta'>"
+            f"<b>현재 버전:</b> v{html.escape(__version__)}<br>"
+            "상단의 '업데이트 확인' 버튼을 누르면 최신 릴리스를 조회합니다."
+            "</div>"
+        )
+        return "".join(parts)
+
+    rel = app_status.latest_release
+    if rel is None:
+        parts.append("<h3>Borealis Firmware Swapper 업데이트</h3>")
+        parts.append(
+            "<div class='meta'>"
+            f"<b>현재 버전:</b> v{html.escape(app_status.current_version)}<br>"
+            "GitHub에 게시된 릴리스를 찾지 못했습니다."
+            "</div>"
+        )
+        return "".join(parts)
+
+    status_line = (
+        f"<span class='warn'>🔔 새 버전 <b>{html.escape(rel.tag_name)}</b>이 출시되었습니다!</span>"
+        if app_status.update_available
+        else "<span class='ok'>✅ 현재 최신 버전의 Borealis Firmware Swapper를 사용 중입니다.</span>"
+    )
+    exe_info = (
+        f"{html.escape(rel.exe_asset_name or 'BorealisSwapper.exe')} ({_format_bytes_human(rel.exe_size)})"
+        if rel.exe_download_url
+        else "Windows EXE 자산 미첨부"
+    )
+    install_note = ""
+    if app_status.update_available:
+        if app_status.can_self_install:
+            install_note = "<br><span class='ok'>• SHA-256 무결성 검증 후 원클릭 자동 교체 설치 가능</span>"
+        elif app_status.self_install_block_reason:
+            install_note = f"<br><span class='warn'>• {html.escape(app_status.self_install_block_reason)}</span>"
+
+    parts.append(f"<h3>{html.escape(rel.title)}</h3>")
+    parts.append(
+        "<div class='meta'>"
+        f"{status_line}<br>"
+        f"<b>현재 버전:</b> v{html.escape(app_status.current_version)} &nbsp;|&nbsp; "
+        f"<b>최신 릴리스:</b> <a href='{html.escape(rel.html_url)}'>{html.escape(rel.tag_name)}</a> "
+        f"({html.escape(format_iso_date_short(rel.published_at))})<br>"
+        f"<b>배포 파일:</b> {exe_info}"
+        f"{install_note}"
+        "</div>"
+    )
+    parts.append("<h3>릴리스 노트</h3>")
+    body_text = html.escape(rel.body or "(릴리스 노트가 없습니다.)")
+    parts.append(f"<div class='notes'>{body_text}</div>")
+    return "".join(parts)
+
+
+class UpdateDetailsDialog(QDialog):
+    """Tabbed dialog showing upstream Nyabsi/Borealis commits and BorealisSwapper release notes."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        *,
+        upstream: UpstreamUpdateStatus | None,
+        local_source: dict,
+        local_aurora: dict,
+        app_status: AppUpdateStatus | None,
+        initial_tab: int = 0,
+        on_install_app: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("업데이트 상세 및 변경 내역")
+        self.resize(700, 520)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        tabs = QTabWidget()
+
+        # Tab 0: Upstream Borealis / Aurora
+        tab_up = QWidget()
+        up_lay = QVBoxLayout(tab_up)
+        up_lay.setContentsMargins(6, 6, 6, 6)
+        up_lay.setSpacing(8)
+        up_browser = QTextBrowser()
+        up_browser.setOpenExternalLinks(True)
+        up_browser.setHtml(_render_upstream_changelog_html(upstream, local_source, local_aurora))
+        up_lay.addWidget(up_browser, 1)
+
+        up_btns = QHBoxLayout()
+        btn_open_cmp = QPushButton("GitHub에서 Borealis 커밋 열기")
+        cmp_url = upstream.compare_url if upstream else f"{BOREALIS_REPO_URL}/commits/{BOREALIS_BRANCH}"
+        btn_open_cmp.clicked.connect(lambda: _open_https_url(cmp_url))
+        up_btns.addWidget(btn_open_cmp)
+        up_btns.addStretch(1)
+        up_lay.addLayout(up_btns)
+        tabs.addTab(tab_up, "원본 Borealis / Aurora 변경 내역")
+
+        # Tab 1: Self App Release
+        tab_app = QWidget()
+        app_lay = QVBoxLayout(tab_app)
+        app_lay.setContentsMargins(6, 6, 6, 6)
+        app_lay.setSpacing(8)
+        app_browser = QTextBrowser()
+        app_browser.setOpenExternalLinks(True)
+        app_browser.setHtml(_render_app_release_html(app_status))
+        app_lay.addWidget(app_browser, 1)
+
+        app_btns = QHBoxLayout()
+        rel_url = (
+            app_status.latest_release.html_url
+            if (app_status and app_status.latest_release)
+            else APP_RELEASES_URL
+        )
+        btn_open_rel = QPushButton("GitHub Releases 열기")
+        btn_open_rel.clicked.connect(lambda: _open_https_url(rel_url))
+        app_btns.addWidget(btn_open_rel)
+        app_btns.addStretch(1)
+
+        if app_status and app_status.update_available and app_status.can_self_install and on_install_app:
+            btn_install = QPushButton("지금 업데이트 설치")
+            btn_install.setObjectName("PrimaryButton")
+
+            def _trigger() -> None:
+                self.accept()
+                on_install_app()
+
+            btn_install.clicked.connect(_trigger)
+            app_btns.addWidget(btn_install)
+
+        app_lay.addLayout(app_btns)
+        tabs.addTab(tab_app, f"프로그램 업데이트 (v{__version__})")
+        tabs.setCurrentIndex(1 if initial_tab == 1 else 0)
+        root.addWidget(tabs, 1)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        btn_close = QPushButton("닫기")
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+        root.addLayout(footer)
 
 
 class MainWindow(QMainWindow):
@@ -78,11 +362,16 @@ class MainWindow(QMainWindow):
         self.store = StateStore(self.paths.state_db_path)
         self.steamvr: SteamVrInstallation | None = None
         self.last_scan: ScanOutcome | None = None
+        self.upstream_status: UpstreamUpdateStatus | None = None
+        self.app_update_status: AppUpdateStatus | None = None
         self.stock_cache: dict[str, StockFirmwareSelection] = {}
         self.busy = False
         self._in_modal_action = False
+        self._restarting_for_update = False
 
         self._scan_worker: DeviceScanWorker | None = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._app_update_worker: AppUpdateDownloadWorker | None = None
         self._build_worker: SyncAndBuildWorker | None = None
         self._stock_worker: StockDownloadWorker | None = None
         self._swap_worker: SwapWorker | None = None
@@ -93,8 +382,8 @@ class MainWindow(QMainWindow):
             icon_file = resource_path("assets/borealis_swapper.png")
         if icon_file.is_file():
             self.setWindowIcon(QIcon(str(icon_file)))
-        self.setMinimumSize(940, 660)
-        self.resize(1160, 840)
+        self.setMinimumSize(960, 680)
+        self.resize(1180, 860)
         self._build_ui()
         self._refresh_steamvr_and_stock()
         self._refresh_local_build_cards()
@@ -107,6 +396,9 @@ class MainWindow(QMainWindow):
         self._poll_timer.start()
         self.trigger_scan(force_inspect=True)
 
+        # Non-blocking background check for upstream Borealis/Aurora commits & App releases
+        QTimer.singleShot(1200, lambda: self.trigger_update_check(silent=True))
+
     # ------------------------------------------------------------------ UI setup
     def _build_ui(self) -> None:
         central = QWidget()
@@ -117,24 +409,78 @@ class MainWindow(QMainWindow):
 
         # Header
         header = QHBoxLayout()
+        header.setSpacing(8)
         title_box = QVBoxLayout()
+        title_box.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
         title = QLabel(APP_DISPLAY_NAME)
         title.setObjectName("AppTitle")
+        self.lbl_version_badge = QLabel(f"v{__version__}")
+        self.lbl_version_badge.setObjectName("VersionBadge")
+        self.btn_header_app_update = QPushButton("")
+        self.btn_header_app_update.setObjectName("VersionBadgeUpdate")
+        self.btn_header_app_update.setVisible(False)
+        self.btn_header_app_update.clicked.connect(lambda: self._open_update_details(initial_tab=1))
+        title_row.addWidget(title)
+        title_row.addWidget(self.lbl_version_badge)
+        title_row.addWidget(self.btn_header_app_update)
+        title_row.addStretch(1)
+
         subtitle = QLabel(
-            "Vive Tracker 3.0 · Valve Index Controller 지원  |  Zero-Docker 네이티브 빌드 & 안전 스왑"
+            "Vive Tracker 3.0 · Valve Index Controller  |  Zero-Docker 네이티브 빌드 & 안전 스왑"
         )
         subtitle.setObjectName("AppSubtitle")
-        title_box.addWidget(title)
+        title_box.addLayout(title_row)
         title_box.addWidget(subtitle)
         header.addLayout(title_box, 1)
 
+        self.btn_check_updates = QPushButton("업데이트 확인")
+        self.btn_check_updates.setToolTip(
+            "Nyabsi/Borealis 최신 커밋 · Aurora FPGA 릴리스 · BorealisSwapper 새 버전을 확인합니다."
+        )
+        self.btn_check_updates.clicked.connect(lambda: self.trigger_update_check(silent=False))
         self.btn_refresh = QPushButton("기기 새로고침")
         self.btn_refresh.clicked.connect(lambda: self.trigger_scan(force_inspect=True))
         self.btn_open_data = QPushButton("데이터 폴더 열기")
         self.btn_open_data.clicked.connect(self._open_data_folder)
+        header.addWidget(self.btn_check_updates)
         header.addWidget(self.btn_refresh)
         header.addWidget(self.btn_open_data)
         root.addLayout(header)
+
+        # App Self-Update Notification Bar (hidden until a newer BorealisSwapper release is found)
+        self.app_update_banner = QFrame()
+        self.app_update_banner.setObjectName("AppUpdateBanner")
+        self.app_update_banner.setVisible(False)
+        self.app_update_banner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        app_upd_lay = QHBoxLayout(self.app_update_banner)
+        app_upd_lay.setContentsMargins(14, 8, 12, 8)
+        app_upd_lay.setSpacing(10)
+        app_upd_text = QVBoxLayout()
+        app_upd_text.setSpacing(2)
+        self.lbl_app_update_title = QLabel("")
+        self.lbl_app_update_title.setObjectName("AppUpdateTitle")
+        self.lbl_app_update_detail = QLabel("")
+        self.lbl_app_update_detail.setObjectName("AppUpdateDetail")
+        self.lbl_app_update_detail.setWordWrap(True)
+        app_upd_text.addWidget(self.lbl_app_update_title)
+        app_upd_text.addWidget(self.lbl_app_update_detail)
+        app_upd_lay.addLayout(app_upd_text, 1)
+
+        self.btn_app_notes = QPushButton("릴리스 노트")
+        self.btn_app_notes.setObjectName("GhostButton")
+        self.btn_app_notes.clicked.connect(lambda: self._open_update_details(initial_tab=1))
+        self.btn_app_install = QPushButton("지금 업데이트 설치")
+        self.btn_app_install.setObjectName("PrimaryButton")
+        self.btn_app_install.clicked.connect(self._start_app_update_or_open_releases)
+        self.btn_app_dismiss = QPushButton("닫기")
+        self.btn_app_dismiss.setObjectName("GhostButton")
+        self.btn_app_dismiss.clicked.connect(self._dismiss_app_update_banner)
+        app_upd_lay.addWidget(self.btn_app_notes)
+        app_upd_lay.addWidget(self.btn_app_install)
+        app_upd_lay.addWidget(self.btn_app_dismiss)
+        root.addWidget(self.app_update_banner)
 
         # Safety Interlock Banner
         self.banner_frame = QFrame()
@@ -218,21 +564,51 @@ class MainWindow(QMainWindow):
         right = QVBoxLayout()
         right.setSpacing(12)
 
-        grp_build = QGroupBox("3. Borealis + Aurora 최신 소스 동기화 & 네이티브 빌드")
+        grp_build = QGroupBox("3. Borealis + Aurora 원본 업데이트 추적 & 네이티브 빌드")
         grp_build.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         build_lay = QVBoxLayout(grp_build)
+        build_lay.setSpacing(8)
+
+        up_status_row = QHBoxLayout()
+        up_status_row.setSpacing(8)
+        self.lbl_upstream_badge = QLabel("원격 확인 대기 중")
+        self.lbl_upstream_badge.setObjectName("BadgeMuted")
+        self.lbl_upstream_checked = QLabel("")
+        self.lbl_upstream_checked.setObjectName("MutedText")
+        self.btn_view_changelog = QPushButton("변경 내역")
+        self.btn_view_changelog.setObjectName("GhostButton")
+        self.btn_view_changelog.setToolTip("Nyabsi/Borealis 최신 커밋 목록과 Aurora 릴리스 비교 내역을 봅니다.")
+        self.btn_view_changelog.clicked.connect(lambda: self._open_update_details(initial_tab=0))
+        up_status_row.addWidget(self.lbl_upstream_badge)
+        up_status_row.addWidget(self.lbl_upstream_checked, 1)
+        up_status_row.addWidget(self.btn_view_changelog)
+        build_lay.addLayout(up_status_row)
+
+        meta_panel = QFrame()
+        meta_panel.setObjectName("MetaPanel")
+        meta_lay = QVBoxLayout(meta_panel)
+        meta_lay.setContentsMargins(10, 8, 10, 8)
+        meta_lay.setSpacing(5)
         self.lbl_source = QLabel("로컬 Borealis 소스: 미동기화")
         self.lbl_source.setWordWrap(True)
+        self.lbl_remote_source = QLabel("GitHub master 최신: 확인 중...")
+        self.lbl_remote_source.setWordWrap(True)
         self.lbl_aurora = QLabel("Aurora FPGA 릴리스: 미다운로드")
         self.lbl_aurora.setWordWrap(True)
         self.lbl_builds = QLabel("로컬 빌드 산출물: 없음")
         self.lbl_builds.setWordWrap(True)
-        build_lay.addWidget(self.lbl_source)
-        build_lay.addWidget(self.lbl_aurora)
-        build_lay.addWidget(self.lbl_builds)
+        meta_lay.addWidget(self.lbl_source)
+        meta_lay.addWidget(self.lbl_remote_source)
+        meta_lay.addWidget(self.lbl_aurora)
+        meta_lay.addWidget(self.lbl_builds)
+        build_lay.addWidget(meta_panel)
 
         self.btn_sync_build = QPushButton("GitHub 최신 Pull + Aurora 다운로드 + 네이티브 빌드")
         self.btn_sync_build.setObjectName("PrimaryButton")
+        self.btn_sync_build.setToolTip(
+            "Nyabsi/Borealis master 최신 커밋과 Aurora FPGA를 동기화하고 빌드합니다. "
+            "이미 최신 커밋의 검증된 로컬 빌드가 있으면 재컴파일을 자동으로 생략합니다."
+        )
         self.btn_sync_build.clicked.connect(self._start_sync_and_build)
         build_lay.addWidget(self.btn_sync_build)
         right.addWidget(grp_build)
@@ -290,6 +666,12 @@ class MainWindow(QMainWindow):
         grp_swap = QGroupBox("5. 원클릭 펌웨어 스왑 (ice40 + application 동시 교체)")
         grp_swap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         swap_lay = QVBoxLayout(grp_swap)
+        swap_lay.setSpacing(8)
+        self.lbl_swap_hint = QLabel("기기 연결 및 펌웨어 준비 상태를 확인하는 중...")
+        self.lbl_swap_hint.setObjectName("SwapHintLabel")
+        self.lbl_swap_hint.setWordWrap(True)
+        swap_lay.addWidget(self.lbl_swap_hint)
+
         swap_btns = QHBoxLayout()
         self.btn_swap_borealis = QPushButton("Borealis + Aurora 적용 (절전 최적화)")
         self.btn_swap_borealis.setObjectName("SuccessButton")
@@ -325,12 +707,17 @@ class MainWindow(QMainWindow):
         bottom_lay.setSpacing(6)
 
         prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
         self.lbl_progress = QLabel("대기 중")
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.btn_clear_log = QPushButton("로그 지우기")
+        self.btn_clear_log.setObjectName("GhostButton")
+        self.btn_clear_log.clicked.connect(self.log_view_clear)
         prog_row.addWidget(self.lbl_progress, 1)
         prog_row.addWidget(self.progress_bar, 1)
+        prog_row.addWidget(self.btn_clear_log)
         bottom_lay.addLayout(prog_row)
 
         self.log_view = QPlainTextEdit()
@@ -354,8 +741,16 @@ class MainWindow(QMainWindow):
         ts = time.strftime("%H:%M:%S")
         self.log_view.appendPlainText(f"[{ts}] {msg}")
 
+    def log_view_clear(self) -> None:
+        self.log_view.clear()
+
     def _selected_board_type(self) -> str:
         return str(self.combo_board.currentData())
+
+    def _set_style_id(self, widget: QWidget, obj_name: str) -> None:
+        widget.setObjectName(obj_name)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
 
     def _set_windows_close_enabled(self, enabled: bool) -> None:
         """Gray out & disable the native Windows title-bar X button and system Close menu."""
@@ -411,8 +806,14 @@ class MainWindow(QMainWindow):
             self._poll_timer.stop()
         else:
             self._poll_timer.start()
+        self.btn_check_updates.setEnabled(not busy)
         self.btn_refresh.setEnabled(not busy)
         self.btn_open_data.setEnabled(not busy)
+        self.btn_view_changelog.setEnabled(not busy)
+        self.btn_header_app_update.setEnabled(not busy)
+        self.btn_app_notes.setEnabled(not busy)
+        self.btn_app_install.setEnabled(not busy)
+        self.btn_app_dismiss.setEnabled(not busy)
         self.btn_sync_build.setEnabled(not busy)
         self.btn_pick_svr.setEnabled(not busy)
         self.btn_download_stock.setEnabled(
@@ -443,6 +844,15 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._restarting_for_update:
+            self._poll_timer.stop()
+            if self._scan_worker is not None and self._scan_worker.isRunning():
+                self._scan_worker.wait(3000)
+            if self._update_check_worker is not None and self._update_check_worker.isRunning():
+                self._update_check_worker.wait(2000)
+            self._set_prevent_system_sleep(False)
+            event.accept()
+            return
         if self._swap_worker is not None and self._swap_worker.isRunning():
             QMessageBox.warning(
                 self,
@@ -470,12 +880,23 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        if self._app_update_worker is not None and self._app_update_worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "앱 업데이트 다운로드 진행 중 — 종료 대기 필요",
+                "새 버전 다운로드 및 SHA-256 무결성 검증이 진행 중입니다.\n"
+                "잠시 후 완료되면 자동으로 재시작됩니다.",
+            )
+            event.ignore()
+            return
         if self.busy:
             event.ignore()
             return
         self._poll_timer.stop()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.wait(5000)
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            self._update_check_worker.wait(3000)
         self._set_prevent_system_sleep(False)
         event.accept()
 
@@ -722,35 +1143,376 @@ class MainWindow(QMainWindow):
         self._refresh_steamvr_and_stock()
         self.append_log(f"[{bt}] 순정 {label} 파일 지정 완료: {Path(file_path).name}")
 
-    # ------------------------------------------------------------------ Local Builds
+    # ------------------------------------------------------------------ Local Builds & Update Tracking
+    def _effective_remote_commit(self) -> tuple[str, str, str, str]:
+        """Return (sha, short_sha, date_iso, message) from live check or cached check."""
+        if self.upstream_status is not None:
+            rc = self.upstream_status.remote_commit
+            return rc.sha, rc.short_sha, rc.date_iso, rc.message
+        cached = self.store.get_upstream_check()
+        return (
+            str(cached.get("remote_sha") or ""),
+            str(cached.get("remote_short_sha") or ""),
+            str(cached.get("remote_date_iso") or ""),
+            str(cached.get("remote_message") or ""),
+        )
+
     def _refresh_local_build_cards(self) -> None:
         src = self.store.get_source_info()
+        local_sha = str(src.get("commit_sha") or "")
         if src.get("short_sha"):
             self.lbl_source.setText(
-                f"Borealis 소스: {src['short_sha']} ({src.get('method', '')}) — {src.get('message', '')}"
+                f"로컬 Borealis: {src['short_sha']} ({src.get('method', '')}) — {src.get('message', '')}"
             )
         else:
-            self.lbl_source.setText("Borealis 소스: 미동기화 (아래 버튼을 눌러 Pull & 빌드)")
+            self.lbl_source.setText("로컬 Borealis: 미동기화 (아래 버튼을 눌러 Pull & 빌드)")
+
+        up = self.upstream_status
+        remote_sha, remote_short, remote_date, remote_msg = self._effective_remote_commit()
+
+        if up is not None:
+            checked_str = time.strftime("%H:%M:%S", time.localtime(up.checked_at))
+            self.lbl_upstream_checked.setText(f"확인: {checked_str}")
+            ahead_txt = ""
+            if up.source_update_available and up.ahead_by is not None and up.ahead_by > 0:
+                ahead_txt = f"  (+{up.ahead_by}개 새 커밋)"
+            elif up.compare_status == "diverged":
+                ahead_txt = "  (히스토리 분기)"
+            self.lbl_remote_source.setText(
+                f"GitHub {BOREALIS_BRANCH}: {remote_short} ({format_iso_date_short(remote_date)}){ahead_txt} — {remote_msg}"
+            )
+        elif remote_short:
+            cached = self.store.get_upstream_check()
+            checked_at = int(cached.get("checked_at") or 0)
+            self.lbl_upstream_checked.setText(
+                f"이전 확인: {time.strftime('%m-%d %H:%M', time.localtime(checked_at))}" if checked_at else ""
+            )
+            self.lbl_remote_source.setText(
+                f"GitHub {BOREALIS_BRANCH} (최근 캐시): {remote_short} ({format_iso_date_short(remote_date)}) — {remote_msg}"
+            )
+        else:
+            self.lbl_upstream_checked.setText("")
+            self.lbl_remote_source.setText(f"GitHub {BOREALIS_BRANCH}: 미확인 ('업데이트 확인' 클릭)")
 
         aur = self.store.get_aurora_info()
-        if aur.get("tag_name"):
+        local_aur_tag = str(aur.get("tag_name") or "")
+        if up is not None and up.remote_aurora is not None:
+            if not local_aur_tag:
+                self.lbl_aurora.setText(
+                    f"Aurora FPGA: 미다운로드  →  원격 최신 {up.remote_aurora.tag_name}"
+                )
+            elif up.aurora_update_available:
+                self.lbl_aurora.setText(
+                    f"Aurora FPGA: {local_aur_tag}  →  ⬆️ 새 릴리스 {up.remote_aurora.tag_name}"
+                )
+            else:
+                self.lbl_aurora.setText(
+                    f"Aurora FPGA: {local_aur_tag} (최신 일치 · SHA256={str(aur.get('asset_sha256', ''))[:10]}...)"
+                )
+        elif local_aur_tag:
             self.lbl_aurora.setText(
-                f"Aurora FPGA: {aur['tag_name']} (SHA256={str(aur.get('asset_sha256', ''))[:12]}...)"
+                f"Aurora FPGA: {local_aur_tag} (SHA256={str(aur.get('asset_sha256', ''))[:12]}...)"
             )
         else:
             self.lbl_aurora.setText("Aurora FPGA: 미다운로드")
 
+        target_sha_for_build = remote_sha or local_sha
+        all_builds_match_latest = True
         lines: list[str] = []
         for p in POC_PROFILES:
             b = self.store.latest_build(p.board_type)
             if b and Path(b["fw_path"]).is_file():
+                b_sha = str(b.get("commit_sha") or "")
+                if target_sha_for_build and b_sha.lower() != target_sha_for_build.lower():
+                    all_builds_match_latest = False
+                    state_tag = f"업데이트 빌드 필요 (→ {target_sha_for_build[:7]})"
+                else:
+                    state_tag = "준비 완료"
                 lines.append(
-                    f"• {p.display_name}: 커밋 {b['short_sha']} | raw CRC-32={b['app_raw_crc32']} | 준비 완료"
+                    f"• {p.display_name}: {b['short_sha']} | CRC {b['app_raw_crc32']} | {state_tag}"
                 )
             else:
+                all_builds_match_latest = False
                 lines.append(f"• {p.display_name}: 미빌드")
         self.lbl_builds.setText("\n".join(lines))
+
+        # Status badge & primary build button label
+        if up is not None:
+            if up.source_update_available and up.local_commit_sha:
+                n_str = f" (+{up.ahead_by} 커밋)" if (up.ahead_by and up.ahead_by > 0) else ""
+                self._set_style_id(self.lbl_upstream_badge, "BadgeUpdate")
+                self.lbl_upstream_badge.setText(f"원본 업데이트 있음{n_str}")
+                self.btn_sync_build.setText(
+                    f"원본 최신 Pull{n_str} + Aurora 확인 + 네이티브 빌드"
+                )
+            elif up.aurora_update_available:
+                self._set_style_id(self.lbl_upstream_badge, "BadgeUpdate")
+                self.lbl_upstream_badge.setText("Aurora 업데이트 있음")
+                self.btn_sync_build.setText("Aurora 최신 다운로드 + 네이티브 빌드 확인")
+            elif not up.local_commit_sha:
+                self._set_style_id(self.lbl_upstream_badge, "BadgeWarn")
+                self.lbl_upstream_badge.setText("초기 동기화 필요")
+                self.btn_sync_build.setText("GitHub 최신 Pull + Aurora 다운로드 + 네이티브 빌드")
+            elif not all_builds_match_latest:
+                self._set_style_id(self.lbl_upstream_badge, "BadgeWarn")
+                self.lbl_upstream_badge.setText("로컬 빌드 필요")
+                self.btn_sync_build.setText("최신 소스 네이티브 빌드 실행")
+            else:
+                self._set_style_id(self.lbl_upstream_badge, "BadgeUpToDate")
+                self.lbl_upstream_badge.setText("원본 최신 상태")
+                self.btn_sync_build.setText("GitHub 최신 재확인 & 빌드 검증")
+        else:
+            if local_sha and all_builds_match_latest and local_aur_tag:
+                self._set_style_id(self.lbl_upstream_badge, "BadgeMuted")
+                self.lbl_upstream_badge.setText(f"로컬 {local_sha[:7]} 준비됨")
+            else:
+                self._set_style_id(self.lbl_upstream_badge, "BadgeMuted")
+                self.lbl_upstream_badge.setText("원격 확인 대기 중")
+            self.btn_sync_build.setText("GitHub 최신 Pull + Aurora 다운로드 + 네이티브 빌드")
+
         self._update_action_buttons()
+
+    def _refresh_app_update_banner(self, *, force_show: bool = False) -> None:
+        st = self.app_update_status
+        if st is None or not st.update_available or st.latest_release is None:
+            self.app_update_banner.setVisible(False)
+            self.btn_header_app_update.setVisible(False)
+            return
+
+        rel = st.latest_release
+        self.btn_header_app_update.setText(f"새 버전 {rel.tag_name}")
+        self.btn_header_app_update.setVisible(True)
+
+        dismissed = self.store.get_dismissed_app_tag()
+        if not force_show and dismissed == rel.tag_name:
+            self.app_update_banner.setVisible(False)
+            return
+
+        self.lbl_app_update_title.setText(
+            f"새 버전 출시: {APP_DISPLAY_NAME} {rel.tag_name}  (현재 v{st.current_version})"
+        )
+        if st.can_self_install:
+            size_str = _format_bytes_human(rel.exe_size)
+            self.lbl_app_update_detail.setText(
+                f"게시일: {format_iso_date_short(rel.published_at)} · {rel.exe_asset_name or 'BorealisSwapper.exe'} ({size_str}) · SHA-256 검증 후 원클릭 자동 업데이트 가능"
+            )
+            self.btn_app_install.setText("지금 업데이트 설치")
+        else:
+            self.lbl_app_update_detail.setText(
+                st.self_install_block_reason
+                or f"게시일: {format_iso_date_short(rel.published_at)} · GitHub Releases에서 최신 버전을 받을 수 있습니다."
+            )
+            self.btn_app_install.setText("GitHub Releases 열기")
+
+        self.app_update_banner.setVisible(True)
+
+    def _dismiss_app_update_banner(self) -> None:
+        if self.app_update_status and self.app_update_status.latest_release:
+            self.store.set_dismissed_app_tag(self.app_update_status.latest_release.tag_name)
+        self.app_update_banner.setVisible(False)
+
+    def trigger_update_check(
+        self,
+        *,
+        silent: bool = False,
+        check_upstream: bool = True,
+        check_app: bool = True,
+    ) -> None:
+        if self.busy and not silent:
+            return
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        if not silent:
+            self.btn_check_updates.setEnabled(False)
+            self.btn_check_updates.setText("확인 중...")
+            self._set_style_id(self.lbl_upstream_badge, "BadgeMuted")
+            self.lbl_upstream_badge.setText("GitHub 조회 중...")
+            self.append_log("GitHub에서 Borealis 원본 커밋 · Aurora 릴리스 · 프로그램 최신 버전을 확인 중...")
+
+        self._update_check_worker = UpdateCheckWorker(
+            self.store,
+            silent=silent,
+            check_upstream=check_upstream,
+            check_app=check_app,
+        )
+        self._update_check_worker.finished_check.connect(self._on_update_check_finished)
+        self._update_check_worker.start()
+
+    def _on_update_check_finished(self, outcome: UpdateCheckOutcome) -> None:
+        self.btn_check_updates.setText("업데이트 확인")
+        self.btn_check_updates.setEnabled(not self.busy)
+
+        if outcome.upstream is not None:
+            self.upstream_status = outcome.upstream
+            rc = outcome.upstream.remote_commit
+            if outcome.upstream.source_update_available and outcome.upstream.local_commit_sha:
+                ahead = (
+                    f"+{outcome.upstream.ahead_by}개 커밋"
+                    if outcome.upstream.ahead_by
+                    else "새 커밋 감지"
+                )
+                self.append_log(
+                    f"[원본 업데이트] Nyabsi/Borealis {BOREALIS_BRANCH}: "
+                    f"{outcome.upstream.local_commit_sha[:7]} → {rc.short_sha} ({ahead}) — {rc.message}"
+                )
+            elif not outcome.silent:
+                self.append_log(
+                    f"[원본 확인] Nyabsi/Borealis {BOREALIS_BRANCH} 최신 커밋: {rc.short_sha} — {rc.message}"
+                )
+            if outcome.upstream.aurora_update_available and outcome.upstream.remote_aurora:
+                self.append_log(
+                    f"[원본 업데이트] Aurora FPGA 최신 릴리스: {outcome.upstream.remote_aurora.tag_name}"
+                )
+        elif outcome.upstream_error and not outcome.silent:
+            self.append_log(f"[원본 확인 실패] {outcome.upstream_error}")
+
+        if outcome.app_update is not None:
+            self.app_update_status = outcome.app_update
+            if outcome.app_update.update_available and outcome.app_update.latest_release:
+                rel = outcome.app_update.latest_release
+                self.append_log(
+                    f"[프로그램 업데이트] {APP_DISPLAY_NAME} 새 버전 {rel.tag_name} 출시! (현재 v{outcome.app_update.current_version})"
+                )
+            elif not outcome.silent:
+                self.append_log(
+                    f"[프로그램 확인] 현재 최신 버전입니다 (v{outcome.app_update.current_version})."
+                )
+        elif outcome.app_error and not outcome.silent:
+            self.append_log(f"[프로그램 확인 실패] {outcome.app_error}")
+
+        self._refresh_local_build_cards()
+        self._refresh_app_update_banner(force_show=(not outcome.silent))
+
+        # Re-render Section 2 so connected Borealis device shows live comparison against remote master
+        if self.last_scan is not None and not self.busy:
+            fallback_msg = self.last_scan.inspect_error or (
+                "Bootloader 모드 (상세 콘솔 미지원)"
+                if self.last_scan.interlock.safe_mode == "ready_bootloader"
+                else "-"
+            )
+            self._render_inspection_panel(
+                self.last_scan.snapshot,
+                self.last_scan.verdict,
+                fallback_msg=fallback_msg,
+            )
+
+        if not outcome.silent:
+            if outcome.upstream_error and outcome.app_error:
+                QMessageBox.warning(
+                    self,
+                    "업데이트 확인 실패",
+                    f"GitHub 업데이트 정보를 조회하지 못했습니다:\n\n"
+                    f"• Borealis 원본: {outcome.upstream_error}\n"
+                    f"• 프로그램 릴리스: {outcome.app_error}",
+                )
+            elif (
+                (outcome.upstream is None or not outcome.upstream.any_update_available)
+                and (outcome.app_update is None or not outcome.app_update.update_available)
+                and not outcome.upstream_error
+                and not outcome.app_error
+            ):
+                self.lbl_progress.setText("원본 펌웨어와 프로그램 모두 최신 상태입니다.")
+
+    def _open_update_details(self, *, initial_tab: int = 0) -> None:
+        if self.busy or self._in_modal_action:
+            return
+        self._in_modal_action = True
+        try:
+            dlg = UpdateDetailsDialog(
+                self,
+                upstream=self.upstream_status,
+                local_source=self.store.get_source_info(),
+                local_aurora=self.store.get_aurora_info(),
+                app_status=self.app_update_status,
+                initial_tab=initial_tab,
+                on_install_app=self._start_app_update_or_open_releases,
+            )
+            dlg.exec()
+        finally:
+            self._in_modal_action = False
+
+    def _start_app_update_or_open_releases(self) -> None:
+        if self.busy or self._in_modal_action:
+            return
+        st = self.app_update_status
+        if st is None or st.latest_release is None:
+            _open_https_url(APP_RELEASES_URL)
+            return
+        rel = st.latest_release
+        if not st.can_self_install:
+            _open_https_url(rel.html_url)
+            return
+
+        self._in_modal_action = True
+        self._poll_timer.stop()
+        try:
+            reply = QMessageBox.question(
+                self,
+                "프로그램 업데이트 설치 확인",
+                f"{APP_DISPLAY_NAME} {rel.tag_name}(으)로 업데이트할까요?\n"
+                f"(현재 버전: v{st.current_version})\n\n"
+                "• SHA-256 체크섬(SHA256SUMS.txt)을 검증한 뒤 실행 파일을 안전하게 교체합니다.\n"
+                "• 다운로드가 끝나면 프로그램이 잠시 종료되었다가 새 버전으로 자동 재시작됩니다.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+        finally:
+            self._in_modal_action = False
+
+        if reply != QMessageBox.StandardButton.Yes:
+            if not self.busy:
+                self._poll_timer.start()
+            return
+
+        self._set_busy(True, lock_reason="앱 업데이트 다운로드 중")
+        self._wait_for_active_scan()
+        self.progress_bar.setRange(0, 0)
+        self.lbl_progress.setText(f"BorealisSwapper {rel.tag_name} 다운로드 준비 중...")
+        self.append_log(f"=== {APP_DISPLAY_NAME} {rel.tag_name} 자동 업데이트 시작 ===")
+
+        self._app_update_worker = AppUpdateDownloadWorker(self.paths, rel)
+        self._app_update_worker.log_line.connect(self.append_log)
+        self._app_update_worker.progress.connect(self._on_progress)
+        self._app_update_worker.succeeded.connect(self._on_app_update_downloaded)
+        self._app_update_worker.failed.connect(self._on_app_update_failed)
+        self._app_update_worker.start()
+
+    def _on_app_update_downloaded(self, staged: StagedAppUpdate) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.lbl_progress.setText(f"{staged.release.tag_name} 검증 완료 — 재시작 적용 중...")
+        QApplication.processEvents()
+        try:
+            launch_windows_self_update(staged, updates_dir=self.paths.updates_dir)
+        except AppUpdateError as exc:
+            self.append_log(f"자동 교체 실행 실패: {exc}")
+            QMessageBox.critical(
+                self,
+                "업데이트 적용 실패",
+                f"검증된 새 버전을 실행 파일에 교체하지 못했습니다:\n\n{exc}\n\n"
+                f"다운로드된 파일 위치: {staged.staged_exe_path}",
+            )
+            self._set_busy(False)
+            return
+
+        self.append_log("업데이터 프로세스 실행 완료. 새 버전 적용을 위해 프로그램을 종료합니다...")
+        self._restarting_for_update = True
+        self._set_windows_close_enabled(True)
+        self._set_prevent_system_sleep(False)
+        QApplication.quit()
+
+    def _on_app_update_failed(self, err: str) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.lbl_progress.setText("프로그램 업데이트 다운로드 실패")
+        QApplication.processEvents()
+        QMessageBox.critical(
+            self,
+            "프로그램 업데이트 오류",
+            f"새 버전을 다운로드하거나 검증하지 못했습니다:\n\n{err}\n\n"
+            "GitHub Releases 페이지에서 직접 내려받을 수도 있습니다.",
+        )
+        self._set_busy(False)
 
     # ------------------------------------------------------------------ Device Scan
     def _wait_for_active_scan(self) -> None:
@@ -853,9 +1615,30 @@ class MainWindow(QMainWindow):
             self.lbl_device.setText(f"{snap.identity.label}  ({snap.identity.sensor_name})")
             self.lbl_serial.setText(f"{snap.serial}  /  HWID 0x{snap.identity.hwid:08X}")
             self.lbl_verdict.setText(verdict.summary)
-            self.lbl_app_info.setText(
-                f"{verdict.app_label}\n{verdict.app_hash_match}  (빌드: {snap.version_report.fw_date_utc})"
-            )
+
+            app_lines = [
+                verdict.app_label,
+                f"{verdict.app_hash_match}  (빌드: {snap.version_report.fw_date_utc})",
+            ]
+            if snap.is_borealis:
+                remote_sha, remote_short, _r_date, _r_msg = self._effective_remote_commit()
+                bt = snap.identity.profile.board_type if snap.identity.profile else ""
+                latest_local_b = self.store.latest_build(bt) if bt else None
+                inst_sha = (verdict.installed_commit_sha or "").lower()
+                if inst_sha and remote_sha:
+                    if inst_sha == remote_sha.lower():
+                        app_lines.append("✓ GitHub master 최신 커밋과 일치")
+                    else:
+                        app_lines.append(
+                            f"⬆️ 업데이트 가능: 기기 {verdict.installed_short_sha} → GitHub 최신 {remote_short}"
+                        )
+                elif inst_sha and latest_local_b and str(latest_local_b.get("commit_sha") or "").lower() != inst_sha:
+                    app_lines.append(
+                        f"⬆️ 로컬 최신 빌드({latest_local_b['short_sha']})로 업데이트 가능"
+                    )
+                elif not inst_sha and remote_short:
+                    app_lines.append(f"ℹ️ GitHub 최신 커밋: {remote_short} (로컬 빌드 후 비교 가능)")
+            self.lbl_app_info.setText("\n".join(app_lines))
             self.lbl_ice_info.setText(f"{verdict.ice40_label}\n{verdict.ice40_hash_match}")
             radio_text = (
                 f"{verdict.radio_label}\n{verdict.radio_detail}"
@@ -970,6 +1753,43 @@ class MainWindow(QMainWindow):
         self.btn_swap_borealis.setEnabled(device_ok and has_lwu and borealis_ready)
         self.btn_swap_stock.setEnabled(device_ok and has_lwu and stock_ready and stock_allowed_in_mode)
 
+        # Actionable 1-line hint so users always know why swap buttons are enabled or locked
+        if not device_ok:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintLabel")
+            self.lbl_swap_hint.setText(
+                "상단 안전 인터락을 통과한 단일 지원 기기가 연결되면 스왑 버튼이 활성화됩니다."
+            )
+        elif not has_lwu:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintLabel")
+            self.lbl_swap_hint.setText(
+                "SteamVR의 lighthouse_watchman_update.exe를 찾지 못했습니다. 섹션 4에서 SteamVR 폴더를 지정하세요."
+            )
+        elif not borealis_ready and not stock_ready:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintLabel")
+            self.lbl_swap_hint.setText(
+                "섹션 3에서 Borealis+Aurora를 빌드하거나 섹션 4에서 순정 펌웨어를 준비하면 스왑할 수 있습니다."
+            )
+        elif not borealis_ready:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintLabel")
+            self.lbl_swap_hint.setText(
+                "순정 롤백 가능 · Borealis 적용을 위해 섹션 3에서 최신 Pull & 빌드를 완료하세요."
+            )
+        elif not stock_ready:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintReady")
+            self.lbl_swap_hint.setText(
+                "Borealis+Aurora 적용 준비 완료 · 순정 롤백이 필요하면 섹션 4에서 순정 펌웨어를 다운로드하세요."
+            )
+        elif not stock_allowed_in_mode:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintReady")
+            self.lbl_swap_hint.setText(
+                "Bootloader 안전 복구: 먼저 'Borealis + Aurora 적용'으로 HWID 검증 후 순정 롤백할 수 있습니다."
+            )
+        else:
+            self._set_style_id(self.lbl_swap_hint, "SwapHintReady")
+            self.lbl_swap_hint.setText(
+                "준비 완료 — Borealis+Aurora 적용 및 순정 SteamVR 롤백을 모두 안전하게 실행할 수 있습니다."
+            )
+
     # ------------------------------------------------------------------ Actions
     def _manual_backup_calibration(self) -> None:
         if self.busy or self._in_modal_action:
@@ -979,14 +1799,12 @@ class MainWindow(QMainWindow):
         dev = self.last_scan.interlock.target_device
         snap = self.last_scan.snapshot
         self._in_modal_action = True
-        self._set_busy(True, lock_reason="플래싱 진행 중")
+        self._set_busy(True, lock_reason="캘리브레이션 백업 중")
         self._set_banner(
             "BannerWarn",
-            "🔒 펌웨어 플래싱 진행 중 — 종료 및 모든 조작 잠금됨",
-            "완료될 때까지 USB 케이블을 뽑거나 PC 전원을 끄지 마세요. "
-            "안전을 위해 모든 버튼 · 창 닫기(X/Alt+F4) · PC 자동 절전이 일시 잠금되었습니다.",
+            "🔒 캘리브레이션(stored_conf) 백업 진행 중",
+            "완료될 때까지 USB 케이블을 뽑지 마세요.",
         )
-        self.lbl_verdict.setText("플래싱 진행 중... (완료 시 자동 갱신)")
         self._wait_for_active_scan()
         try:
             with WatchmanClient.open(snap.usb_path or dev.primary_path, snap.serial) as cli:
@@ -1006,6 +1824,7 @@ class MainWindow(QMainWindow):
         finally:
             self._in_modal_action = False
             self._set_busy(False)
+            self.trigger_scan(force_inspect=True)
 
     def _start_sync_and_build(self) -> None:
         if self.busy or self._in_modal_action:
@@ -1031,19 +1850,46 @@ class MainWindow(QMainWindow):
         else:
             self.progress_bar.setRange(0, 0)
 
-    def _on_build_succeeded(self, _outcome: SyncAndBuildOutcome) -> None:
+    def _on_build_succeeded(self, outcome: SyncAndBuildOutcome) -> None:
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.lbl_progress.setText("동기화 및 빌드 완료")
+        # Immediately reflect synced state in upstream_status badge if it matches
+        if self.upstream_status is not None:
+            src_sha = outcome.source.commit.sha.lower()
+            rem_sha = self.upstream_status.remote_commit.sha.lower()
+            src_match = src_sha == rem_sha
+            aur_match = (
+                self.upstream_status.remote_aurora is not None
+                and self.upstream_status.remote_aurora.tag_name == outcome.aurora.tag_name
+            )
+            self.upstream_status = replace(
+                self.upstream_status,
+                local_commit_sha=outcome.source.commit.sha,
+                source_update_available=(not src_match),
+                compare_status=("up_to_date" if src_match else self.upstream_status.compare_status),
+                ahead_by=(0 if src_match else self.upstream_status.ahead_by),
+                local_aurora_tag=outcome.aurora.tag_name,
+                local_aurora_sha256=outcome.aurora.asset_sha256,
+                aurora_update_available=(not aur_match) if self.upstream_status.remote_aurora else False,
+            )
         self._refresh_local_build_cards()
         QApplication.processEvents()
+        reuse_note = (
+            "\n\n(이미 최신 커밋의 검증된 로컬 빌드가 존재해 재컴파일을 생략했습니다.)"
+            if len(outcome.reused_boards) == len(outcome.artifacts) and outcome.artifacts
+            else ""
+        )
         QMessageBox.information(
             self,
             "빌드 완료",
-            "Borealis 최신 소스(Vive Tracker 3.0 & Valve Index Controller)와 Aurora FPGA 준비가 완료되었습니다!",
+            f"Borealis 최신 소스({outcome.source.commit.short_sha})와 "
+            f"Aurora FPGA({outcome.aurora.tag_name}) 준비가 완료되었습니다!" + reuse_note,
         )
         self._set_busy(False)
         self.trigger_scan(force_inspect=True)
+        if self.upstream_status is None or self.upstream_status.any_update_available:
+            self.trigger_update_check(silent=True, check_upstream=True, check_app=False)
 
     def _on_build_failed(self, err: str) -> None:
         self.progress_bar.setRange(0, 100)

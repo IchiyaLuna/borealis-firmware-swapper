@@ -9,11 +9,21 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from borealis_swapper.config import AppPaths
+from borealis_swapper.core.app_updater import (
+    AppReleaseInfo,
+    AppUpdateStatus,
+    StagedAppUpdate,
+    check_app_update,
+    download_and_verify_app_update,
+)
 from borealis_swapper.core.device_db import POC_PROFILES
+from borealis_swapper.core.fw_format import inspect_fw_file
 from borealis_swapper.core.github_sync import (
     AuroraSyncResult,
     SourceSyncResult,
     StockDumpSyncResult,
+    UpstreamUpdateStatus,
+    check_upstream_updates,
     sync_aurora_fpga,
     sync_borealis_source,
     sync_stock_firmware_dump,
@@ -123,10 +133,126 @@ class DeviceScanWorker(QThread):
 
 
 @dataclass(frozen=True)
+class UpdateCheckOutcome:
+    upstream: UpstreamUpdateStatus | None
+    upstream_error: str | None
+    app_update: AppUpdateStatus | None
+    app_error: str | None
+    silent: bool
+
+
+class UpdateCheckWorker(QThread):
+    finished_check = Signal(object)  # UpdateCheckOutcome
+
+    def __init__(
+        self,
+        store: StateStore,
+        *,
+        silent: bool = False,
+        check_upstream: bool = True,
+        check_app: bool = True,
+    ) -> None:
+        super().__init__()
+        self.store = store
+        self.silent = silent
+        self.check_upstream = check_upstream
+        self.check_app = check_app
+
+    def run(self) -> None:
+        upstream: UpstreamUpdateStatus | None = None
+        upstream_err: str | None = None
+        app_update: AppUpdateStatus | None = None
+        app_err: str | None = None
+
+        if self.check_upstream:
+            try:
+                src = self.store.get_source_info()
+                aur = self.store.get_aurora_info()
+                upstream = check_upstream_updates(
+                    local_commit_sha=src.get("commit_sha") or None,
+                    local_aurora_tag=aur.get("tag_name") or None,
+                    local_aurora_sha256=aur.get("asset_sha256") or None,
+                )
+                self.store.record_upstream_check(
+                    {
+                        "remote_sha": upstream.remote_commit.sha,
+                        "remote_short_sha": upstream.remote_commit.short_sha,
+                        "remote_date_iso": upstream.remote_commit.date_iso,
+                        "remote_message": upstream.remote_commit.message,
+                        "ahead_by": upstream.ahead_by,
+                        "compare_status": upstream.compare_status,
+                        "remote_aurora_tag": upstream.remote_aurora.tag_name if upstream.remote_aurora else "",
+                        "checked_at": upstream.checked_at,
+                    }
+                )
+            except Exception as exc:
+                upstream_err = str(exc)
+
+        if self.check_app:
+            try:
+                app_update = check_app_update()
+                self.store.record_app_update_check(
+                    {
+                        "current_version": app_update.current_version,
+                        "latest_tag": app_update.latest_release.tag_name if app_update.latest_release else "",
+                        "latest_version": app_update.latest_release.version if app_update.latest_release else "",
+                        "update_available": app_update.update_available,
+                        "checked_at": app_update.checked_at,
+                    }
+                )
+            except Exception as exc:
+                app_err = str(exc)
+
+        self.finished_check.emit(
+            UpdateCheckOutcome(
+                upstream=upstream,
+                upstream_error=upstream_err,
+                app_update=app_update,
+                app_error=app_err,
+                silent=self.silent,
+            )
+        )
+
+
+class AppUpdateDownloadWorker(QThread):
+    log_line = Signal(str)
+    progress = Signal(str, int, int)
+    succeeded = Signal(object)  # StagedAppUpdate
+    failed = Signal(str)
+
+    def __init__(self, paths: AppPaths, release: AppReleaseInfo) -> None:
+        super().__init__()
+        self.paths = paths
+        self.release = release
+
+    def run(self) -> None:
+        try:
+            def prog(label: str, done: int, total: int) -> None:
+                self.progress.emit(label, done, total)
+
+            self.log_line.emit(
+                f"Borealis Firmware Swapper {self.release.tag_name} 다운로드 및 SHA-256 검증 시작..."
+            )
+            staged = download_and_verify_app_update(
+                self.release,
+                self.paths.updates_dir,
+                progress=prog,
+            )
+            self.log_line.emit(
+                f"검증 완료: {staged.staged_exe_path.name} (SHA256={staged.sha256[:12]}...)"
+            )
+            self.succeeded.emit(staged)
+        except Exception as exc:
+            self.log_line.emit(traceback.format_exc())
+            self.failed.emit(str(exc))
+
+
+@dataclass(frozen=True)
 class SyncAndBuildOutcome:
     source: SourceSyncResult
     aurora: AuroraSyncResult
     artifacts: dict[str, BuildArtifact]
+    reused_boards: tuple[str, ...] = ()
 
 
 class SyncAndBuildWorker(QThread):
@@ -135,11 +261,55 @@ class SyncAndBuildWorker(QThread):
     succeeded = Signal(object)  # SyncAndBuildOutcome
     failed = Signal(str)
 
-    def __init__(self, paths: AppPaths, store: StateStore, board_types: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        paths: AppPaths,
+        store: StateStore,
+        board_types: tuple[str, ...],
+        *,
+        force_rebuild: bool = False,
+    ) -> None:
         super().__init__()
         self.paths = paths
         self.store = store
         self.board_types = board_types
+        self.force_rebuild = force_rebuild
+
+    def _try_reuse_cached_build(self, board_type: str, commit_sha: str) -> BuildArtifact | None:
+        if self.force_rebuild:
+            return None
+        rec = self.store.find_build_by_commit(board_type, commit_sha)
+        if not rec:
+            return None
+        fw_path = Path(str(rec.get("fw_path") or ""))
+        bin_path = Path(str(rec.get("bin_path") or ""))
+        if not fw_path.is_file() or not bin_path.is_file():
+            return None
+        info = inspect_fw_file(fw_path)
+        if (
+            not info.is_valid
+            or len(info.footers) != 1
+            or not info.vector_table_valid
+            or not info.is_borealis_app
+            or info.raw_crc32 is None
+        ):
+            return None
+        expected_sha = str(rec.get("fw_sha256") or "").lower()
+        expected_crc = str(rec.get("app_raw_crc32") or "").lower()
+        if expected_sha and info.file_sha256.lower() != expected_sha:
+            return None
+        if expected_crc and f"0x{info.raw_crc32:08X}".lower() != expected_crc:
+            return None
+        return BuildArtifact(
+            board_type=board_type,
+            commit_sha=commit_sha,
+            build_epoch=int(rec.get("build_epoch") or 0),
+            elf_path=fw_path.with_suffix(".elf"),
+            bin_path=bin_path,
+            fw_path=fw_path,
+            fw_info=info,
+            size_summary="",
+        )
 
     def run(self) -> None:
         try:
@@ -187,36 +357,56 @@ class SyncAndBuildWorker(QThread):
                 files_meta,
             )
 
-            log("3) 네이티브 ARM LLVM 툴체인(ATfE 23.1.0) 확인 중...")
-            toolchain = ensure_toolchain(self.paths.toolchains_dir, progress=prog, log=log)
-
             artifacts: dict[str, BuildArtifact] = {}
+            reused_boards: list[str] = []
+            need_build: list[str] = []
             targets = self.board_types or tuple(p.board_type for p in POC_PROFILES)
-            for bt in targets:
-                out_dir = self.paths.builds_dir / f"{bt}_{src_res.commit.short_sha}"
-                art = build_borealis_firmware(
-                    repo_dir=src_res.repo_dir,
-                    board_type=bt,
-                    output_dir=out_dir,
-                    toolchain=toolchain,
-                    commit_sha=src_res.commit.sha,
-                    build_epoch=src_res.commit.timestamp_epoch or None,
-                    progress=prog,
-                    log=log,
-                )
-                self.store.record_build(
-                    board_type=bt,
-                    commit_sha=art.commit_sha,
-                    build_epoch=art.build_epoch,
-                    fw_path=art.fw_path,
-                    bin_path=art.bin_path,
-                    app_raw_size=art.fw_info.raw_size or 0,
-                    app_raw_crc32=art.fw_info.raw_crc32 or 0,
-                    fw_sha256=art.fw_info.file_sha256,
-                )
-                artifacts[bt] = art
 
-            self.succeeded.emit(SyncAndBuildOutcome(src_res, aur_res, artifacts))
+            for bt in targets:
+                cached = self._try_reuse_cached_build(bt, src_res.commit.sha)
+                if cached is not None:
+                    artifacts[bt] = cached
+                    reused_boards.append(bt)
+                    log(
+                        f"   [{bt}] 커밋 {src_res.commit.short_sha}의 검증된 로컬 빌드 재사용 "
+                        f"(raw CRC-32=0x{cached.fw_info.raw_crc32:08X}, 재컴파일 생략)"
+                    )
+                else:
+                    need_build.append(bt)
+
+            if need_build:
+                log("3) 네이티브 ARM LLVM 툴체인(ATfE 23.1.0) 확인 중...")
+                toolchain = ensure_toolchain(self.paths.toolchains_dir, progress=prog, log=log)
+
+                for bt in need_build:
+                    out_dir = self.paths.builds_dir / f"{bt}_{src_res.commit.short_sha}"
+                    art = build_borealis_firmware(
+                        repo_dir=src_res.repo_dir,
+                        board_type=bt,
+                        output_dir=out_dir,
+                        toolchain=toolchain,
+                        commit_sha=src_res.commit.sha,
+                        build_epoch=src_res.commit.timestamp_epoch or None,
+                        progress=prog,
+                        log=log,
+                    )
+                    self.store.record_build(
+                        board_type=bt,
+                        commit_sha=art.commit_sha,
+                        build_epoch=art.build_epoch,
+                        fw_path=art.fw_path,
+                        bin_path=art.bin_path,
+                        app_raw_size=art.fw_info.raw_size or 0,
+                        app_raw_crc32=art.fw_info.raw_crc32 or 0,
+                        fw_sha256=art.fw_info.file_sha256,
+                    )
+                    artifacts[bt] = art
+            else:
+                log("3) 모든 대상 보드가 최신 커밋 빌드를 이미 보유하고 있어 컴파일을 생략했습니다.")
+
+            self.succeeded.emit(
+                SyncAndBuildOutcome(src_res, aur_res, artifacts, tuple(reused_boards))
+            )
         except Exception as exc:
             self.log_line.emit(traceback.format_exc())
             self.failed.emit(str(exc))

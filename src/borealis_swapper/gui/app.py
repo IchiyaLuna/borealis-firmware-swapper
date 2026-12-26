@@ -15,15 +15,19 @@ from borealis_swapper.config import (
     default_app_paths,
     resource_path,
 )
+from borealis_swapper.core.app_updater import cleanup_stale_update_artifacts
 from borealis_swapper.core.single_instance import SingleInstanceGuard
 from borealis_swapper.gui.main_window import MainWindow
 
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
-    background-color: #12151c;
-    color: #e6ebf5;
+    background-color: #0f131a;
+    color: #e6edf7;
     font-family: "Malgun Gothic", "Segoe UI", "Noto Sans CJK KR", sans-serif;
-    font-size: 10pt;
+    font-size: 9.5pt;
+}
+QDialog {
+    background-color: #121721;
 }
 #AppTitle {
     font-size: 16pt;
@@ -32,71 +36,183 @@ QMainWindow, QWidget {
 }
 #AppSubtitle {
     font-size: 9pt;
-    color: #93a1b8;
+    color: #8f9fb8;
+}
+#VersionBadge {
+    background-color: #1c2536;
+    border: 1px solid #31425d;
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #7dd3fc;
+}
+#VersionBadgeUpdate {
+    background-color: #193154;
+    border: 1px solid #3b82f6;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #dbeafe;
+}
+#VersionBadgeUpdate:hover {
+    background-color: #1d4ed8;
+}
+#AppUpdateBanner {
+    background-color: #13223b;
+    border: 1px solid #3b82f6;
+    border-left: 4px solid #60a5fa;
+    border-radius: 9px;
+}
+#AppUpdateTitle {
+    font-size: 10pt;
+    font-weight: 700;
+    color: #ffffff;
+}
+#AppUpdateDetail {
+    font-size: 8.8pt;
+    color: #bfdbfe;
 }
 QGroupBox {
-    border: 1px solid #283142;
-    border-radius: 8px;
-    margin-top: 10px;
-    padding: 12px 10px 10px 10px;
-    font-weight: 600;
-    color: #c7d4eb;
-    background-color: #181d27;
+    border: 1px solid #253043;
+    border-radius: 10px;
+    margin-top: 11px;
+    padding: 13px 12px 11px 12px;
+    font-weight: 700;
+    color: #cddaf0;
+    background-color: #161c27;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 6px;
+    left: 12px;
+    padding: 0 7px;
+    color: #dce7fa;
+}
+#MetaPanel {
+    background-color: #10151f;
+    border: 1px solid #222d40;
+    border-radius: 8px;
+}
+#BadgeUpToDate {
+    background-color: #123325;
+    border: 1px solid #1f7a53;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 8.6pt;
+    font-weight: 700;
+    color: #6ee7b7;
+}
+#BadgeUpdate {
+    background-color: #172d4f;
+    border: 1px solid #3b82f6;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 8.6pt;
+    font-weight: 700;
+    color: #93c5fd;
+}
+#BadgeWarn {
+    background-color: #382811;
+    border: 1px solid #c48421;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 8.6pt;
+    font-weight: 700;
+    color: #fcd34d;
+}
+#BadgeMuted {
+    background-color: #1c2433;
+    border: 1px solid #313e54;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 8.6pt;
+    font-weight: 600;
+    color: #94a3b8;
+}
+#MutedText {
+    color: #8f9fb8;
+    font-size: 8.6pt;
 }
 #BannerSafe {
-    background-color: #132d22;
-    border: 1px solid #248a5b;
-    border-radius: 8px;
+    background-color: #112b20;
+    border: 1px solid #217a52;
+    border-left: 4px solid #34d399;
+    border-radius: 9px;
 }
 #BannerWarn {
-    background-color: #332912;
-    border: 1px solid #c49326;
-    border-radius: 8px;
+    background-color: #302510;
+    border: 1px solid #b58521;
+    border-left: 4px solid #fbbf24;
+    border-radius: 9px;
 }
 #BannerBlocked {
-    background-color: #33171b;
-    border: 1px solid #bf3b4b;
-    border-radius: 8px;
+    background-color: #31151a;
+    border: 1px solid #b23747;
+    border-left: 4px solid #f87171;
+    border-radius: 9px;
 }
 #BannerTitle {
-    font-size: 11pt;
+    font-size: 10.5pt;
     font-weight: 700;
     color: #ffffff;
 }
 #VerdictLabel {
     font-weight: 700;
-    color: #7ee3b4;
+    color: #6ee7b7;
 }
 #RadioDoorman {
     color: #7dd3fc;
     font-weight: 600;
 }
 #RadioStock {
-    color: #e6ebf5;
+    color: #e6edf7;
 }
 #RadioUnknown {
-    color: #93a1b8;
+    color: #8f9fb8;
+}
+#SwapHintLabel {
+    color: #94a3b8;
+    font-size: 8.8pt;
+}
+#SwapHintReady {
+    color: #6ee7b7;
+    font-size: 8.8pt;
+    font-weight: 600;
 }
 QPushButton {
-    background-color: #252e40;
-    border: 1px solid #3a4760;
-    border-radius: 6px;
-    padding: 7px 14px;
+    background-color: #222c3e;
+    border: 1px solid #36455e;
+    border-radius: 7px;
+    padding: 7px 13px;
     color: #edf2fc;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #303c54;
+    background-color: #2d3a52;
+    border-color: #495d7e;
+}
+QPushButton:pressed {
+    background-color: #1c2434;
 }
 QPushButton:disabled {
-    background-color: #1c212c;
-    color: #5c687d;
-    border-color: #252c3a;
+    background-color: #191f2a;
+    color: #5a667c;
+    border-color: #232b39;
+}
+#GhostButton {
+    background-color: transparent;
+    border: 1px solid #2e3b52;
+    border-radius: 6px;
+    padding: 4px 10px;
+    color: #c5d4ec;
+    font-size: 8.8pt;
+    font-weight: 600;
+}
+#GhostButton:hover {
+    background-color: #222d40;
+    border-color: #455878;
+    color: #ffffff;
 }
 #PrimaryButton {
     background-color: #2563eb;
@@ -105,6 +221,12 @@ QPushButton:disabled {
 }
 #PrimaryButton:hover {
     background-color: #1d4ed8;
+    border-color: #60a5fa;
+}
+#PrimaryButton:disabled {
+    background-color: #1a2844;
+    border-color: #24385c;
+    color: #6e85ad;
 }
 #SuccessButton {
     background-color: #15803d;
@@ -113,6 +235,12 @@ QPushButton:disabled {
 }
 #SuccessButton:hover {
     background-color: #166534;
+    border-color: #4ade80;
+}
+#SuccessButton:disabled {
+    background-color: #152b20;
+    border-color: #1f4231;
+    color: #5b7f6b;
 }
 #WarnButton {
     background-color: #9a3412;
@@ -121,50 +249,84 @@ QPushButton:disabled {
 }
 #WarnButton:hover {
     background-color: #7c2d12;
+    border-color: #fb923c;
 }
-QListWidget, QPlainTextEdit, QLineEdit, QComboBox {
-    background-color: #0e1117;
-    border: 1px solid #2b3446;
-    border-radius: 6px;
-    padding: 5px;
-    color: #dce4f2;
+#WarnButton:disabled {
+    background-color: #2d1d18;
+    border-color: #462c24;
+    color: #7d6259;
+}
+QListWidget, QPlainTextEdit, QTextBrowser, QLineEdit, QComboBox {
+    background-color: #0c1017;
+    border: 1px solid #273245;
+    border-radius: 7px;
+    padding: 5px 7px;
+    color: #dce5f4;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QTabWidget::pane {
+    border: 1px solid #273245;
+    border-radius: 8px;
+    background-color: #141a24;
+    padding: 8px;
+}
+QTabBar::tab {
+    background-color: #192130;
+    border: 1px solid #273245;
+    border-bottom: none;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    padding: 7px 14px;
+    margin-right: 4px;
+    color: #9fb0cb;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #243149;
+    color: #ffffff;
+    border-color: #3b82f6;
 }
 QProgressBar {
-    background-color: #0e1117;
-    border: 1px solid #2b3446;
-    border-radius: 6px;
+    background-color: #0c1017;
+    border: 1px solid #273245;
+    border-radius: 7px;
     text-align: center;
-    height: 20px;
+    height: 19px;
+    font-size: 8.5pt;
+    color: #e6edf7;
 }
 QProgressBar::chunk {
     background-color: #3b82f6;
-    border-radius: 5px;
+    border-radius: 6px;
 }
 #BodyScroll, #BodyContainer {
     background-color: transparent;
     border: none;
 }
 QSplitter::handle:vertical {
-    background-color: #232b3a;
+    background-color: #222b3b;
     height: 5px;
     border-radius: 2px;
     margin: 2px 0;
 }
 QSplitter::handle:vertical:hover {
-    background-color: #3b4a66;
+    background-color: #3b4f70;
 }
 QScrollBar:vertical {
-    background: #12151c;
+    background: #0f131a;
     width: 8px;
     margin: 0;
 }
 QScrollBar::handle:vertical {
-    background: #2e384d;
+    background: #2c374c;
     min-height: 24px;
     border-radius: 4px;
 }
 QScrollBar::handle:vertical:hover {
-    background: #425170;
+    background: #425374;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
@@ -258,6 +420,7 @@ def main() -> int:
         return 0
 
     try:
+        cleanup_stale_update_artifacts(paths.updates_dir)
         win = MainWindow(paths=paths)
         if not icon.isNull():
             win.setWindowIcon(icon)

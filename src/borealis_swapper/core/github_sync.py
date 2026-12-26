@@ -5,10 +5,13 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -22,6 +25,7 @@ from borealis_swapper.config import (
     BOREALIS_GIT_URL,
     BOREALIS_OWNER,
     BOREALIS_REPO,
+    BOREALIS_REPO_URL,
     STOCK_DUMP_SPECS,
     StockDumpFileSpec,
 )
@@ -53,6 +57,48 @@ class RemoteCommitInfo:
 
 
 @dataclass(frozen=True)
+class CommitSummary:
+    sha: str
+    short_sha: str
+    timestamp_epoch: int
+    date_iso: str
+    message: str
+    author: str
+    html_url: str
+
+
+@dataclass(frozen=True)
+class AuroraReleaseInfo:
+    tag_name: str
+    asset_name: str
+    download_url: str
+    expected_sha256: str | None
+    published_at: str
+    html_url: str
+
+
+@dataclass(frozen=True)
+class UpstreamUpdateStatus:
+    remote_commit: RemoteCommitInfo
+    local_commit_sha: str | None
+    source_update_available: bool
+    compare_status: str  # "up_to_date" | "update_available" | "not_synced" | "diverged"
+    ahead_by: int | None
+    compare_url: str
+    recent_commits: tuple[CommitSummary, ...]
+    remote_aurora: AuroraReleaseInfo | None
+    local_aurora_tag: str | None
+    local_aurora_sha256: str | None
+    aurora_update_available: bool
+    checked_at: int
+    aurora_error: str | None = None
+
+    @property
+    def any_update_available(self) -> bool:
+        return self.source_update_available or self.aurora_update_available
+
+
+@dataclass(frozen=True)
 class SourceSyncResult:
     repo_dir: Path
     commit: RemoteCommitInfo
@@ -81,18 +127,36 @@ class StockDumpSyncResult:
     downloaded_ice40: bool
 
 
+def _github_api_headers(url: str) -> dict[str, str]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "https" and parsed.hostname == "api.github.com":
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def _http_json(url: str, timeout: int = 20) -> object:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/vnd.github+json",
-        },
-    )
+    req = urllib.request.Request(url, headers=_github_api_headers(url))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 403 and exc.headers and exc.headers.get("X-RateLimit-Remaining") == "0":
+            reset_raw = exc.headers.get("X-RateLimit-Reset")
+            reset_hint = ""
+            if reset_raw and reset_raw.isdigit():
+                try:
+                    reset_hint = f" (초기화 시각: {time.strftime('%H:%M:%S', time.localtime(int(reset_raw)))})"
+                except (OSError, OverflowError, ValueError):
+                    pass
+            raise SyncError(
+                f"GitHub API 시간당 요청 한도(60회)를 초과했습니다{reset_hint}. 잠시 후 다시 시도해 주세요."
+            ) from exc
         raise SyncError(f"GitHub API 오류 ({exc.code}): {url}") from exc
     except urllib.error.URLError as exc:
         raise SyncError(f"네트워크 연결 실패 ({url}): {exc.reason}") from exc
@@ -151,22 +215,215 @@ def _parse_iso_epoch(iso_str: str) -> int:
     return int(_dt.datetime.fromisoformat(s).timestamp())
 
 
-def fetch_latest_borealis_commit() -> RemoteCommitInfo:
-    data = _http_json(f"{BOREALIS_API_BASE}/commits/{BOREALIS_BRANCH}")
-    if not isinstance(data, dict) or "sha" not in data:
-        raise SyncError("GitHub 커밋 응답 형식이 올바르지 않습니다.")
-    sha = str(data["sha"])
-    commit_obj = data.get("commit", {})
+def format_iso_date_short(iso_str: str) -> str:
+    """Format an ISO-8601 timestamp into concise local-friendly YYYY-MM-DD HH:MM UTC."""
+    if not iso_str:
+        return "-"
+    try:
+        epoch = _parse_iso_epoch(iso_str)
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+    except (ValueError, OSError, OverflowError):
+        return iso_str
+
+
+def _parse_commit_item(item: dict) -> CommitSummary:
+    sha = str(item["sha"])
+    commit_obj = item.get("commit") if isinstance(item.get("commit"), dict) else {}
     committer = commit_obj.get("committer") or commit_obj.get("author") or {}
-    date_iso = str(committer.get("date") or "")
+    author_obj = commit_obj.get("author") or committer or {}
+    date_iso = str(committer.get("date") or author_obj.get("date") or "")
     epoch = _parse_iso_epoch(date_iso) if date_iso else 0
-    msg = str(commit_obj.get("message") or "").splitlines()[0] if commit_obj.get("message") else ""
-    return RemoteCommitInfo(
+    raw_msg = str(commit_obj.get("message") or "")
+    msg = raw_msg.splitlines()[0].strip() if raw_msg else ""
+    author = str(author_obj.get("name") or "")
+    if not author and isinstance(item.get("author"), dict):
+        author = str(item["author"].get("login") or "")
+    html_url = str(item.get("html_url") or f"{BOREALIS_REPO_URL}/commit/{sha}")
+    return CommitSummary(
         sha=sha,
         short_sha=sha[:7],
         timestamp_epoch=epoch,
         date_iso=date_iso,
         message=msg,
+        author=author,
+        html_url=html_url,
+    )
+
+
+def fetch_latest_borealis_commit() -> RemoteCommitInfo:
+    data = _http_json(f"{BOREALIS_API_BASE}/commits/{BOREALIS_BRANCH}")
+    if not isinstance(data, dict) or "sha" not in data:
+        raise SyncError("GitHub 커밋 응답 형식이 올바르지 않습니다.")
+    summary = _parse_commit_item(data)
+    return RemoteCommitInfo(
+        sha=summary.sha,
+        short_sha=summary.short_sha,
+        timestamp_epoch=summary.timestamp_epoch,
+        date_iso=summary.date_iso,
+        message=summary.message,
+    )
+
+
+def fetch_latest_aurora_release() -> AuroraReleaseInfo:
+    """Query GitHub Releases for the latest Aurora FPGA zip asset without downloading it."""
+    releases = _http_json(f"{BOREALIS_API_BASE}/releases")
+    if not isinstance(releases, list):
+        raise SyncError("GitHub 릴리스 목록 형식이 올바르지 않습니다.")
+
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        for asset in rel.get("assets", []):
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name", ""))
+            if name.lower().endswith(".zip") and "aurora" in name.lower():
+                tag_name = str(rel.get("tag_name") or "unknown")
+                download_url = str(asset.get("browser_download_url") or "")
+                if not download_url.startswith("https://"):
+                    raise SyncError(f"안전하지 않은 Aurora 다운로드 URL입니다: {download_url}")
+                digest_field = str(asset.get("digest") or "")
+                expected_sha = (
+                    digest_field.split(":", 1)[1].lower()
+                    if digest_field.startswith("sha256:")
+                    else None
+                )
+                return AuroraReleaseInfo(
+                    tag_name=tag_name,
+                    asset_name=Path(name).name,
+                    download_url=download_url,
+                    expected_sha256=expected_sha,
+                    published_at=str(rel.get("published_at") or ""),
+                    html_url=str(rel.get("html_url") or f"{BOREALIS_REPO_URL}/releases"),
+                )
+
+    raise SyncError("Borealis GitHub Releases에서 Aurora FPGA zip 자산을 찾지 못했습니다.")
+
+
+def check_upstream_updates(
+    *,
+    local_commit_sha: str | None = None,
+    local_aurora_tag: str | None = None,
+    local_aurora_sha256: str | None = None,
+    max_commits: int = 12,
+) -> UpstreamUpdateStatus:
+    """Check `Nyabsi/Borealis` master commits and Aurora FPGA releases against local state."""
+    per_page = max(1, min(int(max_commits), 30))
+    raw_commits = _http_json(
+        f"{BOREALIS_API_BASE}/commits?sha={BOREALIS_BRANCH}&per_page={per_page}"
+    )
+    if not isinstance(raw_commits, list) or not raw_commits:
+        raise SyncError("GitHub 커밋 목록 응답이 비어 있거나 올바르지 않습니다.")
+
+    parsed_commits = tuple(
+        _parse_commit_item(item)
+        for item in raw_commits
+        if isinstance(item, dict) and item.get("sha")
+    )
+    if not parsed_commits:
+        raise SyncError("GitHub 커밋 목록에서 유효한 커밋을 찾지 못했습니다.")
+
+    head = parsed_commits[0]
+    remote_commit = RemoteCommitInfo(
+        sha=head.sha,
+        short_sha=head.short_sha,
+        timestamp_epoch=head.timestamp_epoch,
+        date_iso=head.date_iso,
+        message=head.message,
+    )
+
+    norm_local = (local_commit_sha or "").strip().lower() or None
+    compare_url = f"{BOREALIS_REPO_URL}/commits/{BOREALIS_BRANCH}"
+    display_commits: tuple[CommitSummary, ...] = parsed_commits
+    source_update_available = False
+    compare_status = "up_to_date"
+    ahead_by: int | None = 0
+
+    if norm_local is None:
+        source_update_available = True
+        compare_status = "not_synced"
+        ahead_by = None
+        display_commits = parsed_commits
+    elif norm_local == head.sha.lower():
+        source_update_available = False
+        compare_status = "up_to_date"
+        ahead_by = 0
+        display_commits = parsed_commits[:8]
+    else:
+        source_update_available = True
+        compare_status = "update_available"
+        # Fast path: if local_sha is already in the recent commits window, avoid an extra API call.
+        match_idx = next(
+            (i for i, c in enumerate(parsed_commits) if c.sha.lower() == norm_local),
+            None,
+        )
+        if match_idx is not None:
+            ahead_by = match_idx
+            display_commits = parsed_commits[:match_idx]
+            compare_url = f"{BOREALIS_REPO_URL}/compare/{norm_local[:12]}...{head.short_sha}"
+        else:
+            ahead_by = None
+            try:
+                cmp_data = _http_json(f"{BOREALIS_API_BASE}/compare/{norm_local}...{head.sha}")
+                if isinstance(cmp_data, dict):
+                    st = str(cmp_data.get("status") or "")
+                    cmp_html = str(cmp_data.get("html_url") or "")
+                    if cmp_html.startswith("https://"):
+                        compare_url = cmp_html
+                    cmp_commits_raw = cmp_data.get("commits")
+                    if isinstance(cmp_commits_raw, list) and cmp_commits_raw:
+                        parsed_cmp = [
+                            _parse_commit_item(c)
+                            for c in reversed(cmp_commits_raw)
+                            if isinstance(c, dict) and c.get("sha")
+                        ]
+                        if parsed_cmp:
+                            display_commits = tuple(parsed_cmp[:20])
+                    if st == "identical":
+                        source_update_available = False
+                        compare_status = "up_to_date"
+                        ahead_by = 0
+                    elif st == "ahead":
+                        source_update_available = True
+                        compare_status = "update_available"
+                        ahead_by = int(cmp_data.get("ahead_by") or 0)
+                    elif st in ("diverged", "behind"):
+                        source_update_available = True
+                        compare_status = "diverged"
+                        ahead_by = int(cmp_data.get("ahead_by") or 0)
+            except SyncError:
+                # Rewritten history / 404 / transient compare error: still report update cleanly.
+                ahead_by = None
+                display_commits = parsed_commits
+
+    remote_aurora: AuroraReleaseInfo | None = None
+    aurora_error: str | None = None
+    aurora_update_available = False
+    try:
+        remote_aurora = fetch_latest_aurora_release()
+        norm_tag = (local_aurora_tag or "").strip()
+        norm_sha = (local_aurora_sha256 or "").strip().lower()
+        if not norm_tag or norm_tag != remote_aurora.tag_name:
+            aurora_update_available = True
+        elif remote_aurora.expected_sha256 and norm_sha and norm_sha != remote_aurora.expected_sha256:
+            aurora_update_available = True
+    except SyncError as exc:
+        aurora_error = str(exc)
+
+    return UpstreamUpdateStatus(
+        remote_commit=remote_commit,
+        local_commit_sha=norm_local,
+        source_update_available=source_update_available,
+        compare_status=compare_status,
+        ahead_by=ahead_by,
+        compare_url=compare_url,
+        recent_commits=display_commits,
+        remote_aurora=remote_aurora,
+        local_aurora_tag=(local_aurora_tag or "").strip() or None,
+        local_aurora_sha256=(local_aurora_sha256 or "").strip().lower() or None,
+        aurora_update_available=aurora_update_available,
+        checked_at=int(time.time()),
+        aurora_error=aurora_error,
     )
 
 
@@ -348,35 +605,14 @@ def sync_aurora_fpga(
     """Fetch and verify the latest Aurora FPGA release archive from GitHub."""
     if progress:
         progress("GitHub에서 Aurora FPGA 릴리스 확인 중...", 0, 0)
-    releases = _http_json(f"{BOREALIS_API_BASE}/releases")
-    if not isinstance(releases, list):
-        raise SyncError("GitHub 릴리스 목록 형식이 올바르지 않습니다.")
-
-    chosen_release: dict | None = None
-    chosen_asset: dict | None = None
-    for rel in releases:
-        if not isinstance(rel, dict):
-            continue
-        for asset in rel.get("assets", []):
-            name = str(asset.get("name", ""))
-            if name.lower().endswith(".zip") and "aurora" in name.lower():
-                chosen_release = rel
-                chosen_asset = asset
-                break
-        if chosen_asset:
-            break
-
-    if not chosen_release or not chosen_asset:
-        raise SyncError("Borealis GitHub Releases에서 Aurora FPGA zip 자산을 찾지 못했습니다.")
-
-    tag_name = str(chosen_release.get("tag_name") or "unknown")
+    rel_info = fetch_latest_aurora_release()
+    tag_name = rel_info.tag_name
     safe_tag = "".join(c if c.isalnum() or c in "._-" else "_" for c in tag_name).strip(".")
     if not safe_tag or safe_tag in (".", ".."):
         raise SyncError(f"안전하지 않은 Aurora 릴리스 태그명입니다: {tag_name}")
-    asset_name = Path(str(chosen_asset["name"])).name
-    download_url = str(chosen_asset["browser_download_url"])
-    digest_field = str(chosen_asset.get("digest") or "")
-    expected_sha = digest_field.split(":", 1)[1].lower() if digest_field.startswith("sha256:") else None
+    asset_name = rel_info.asset_name
+    download_url = rel_info.download_url
+    expected_sha = rel_info.expected_sha256
 
     target_dir = (aurora_root / safe_tag).resolve()
     aurora_resolved = aurora_root.resolve()

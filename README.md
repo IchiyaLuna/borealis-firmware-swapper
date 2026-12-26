@@ -10,8 +10,9 @@
 
 ## 주요 기능
 
-1. **Zero-Docker / Zero-WSL2 네이티브 빌드**
-   - GitHub에서 `Nyabsi/Borealis` 최신 소스를 자동 동기화(Git 미설치 시 GitHub Zipball 자동 폴백)하고, 최신 **Aurora FPGA** 릴리스(`aurora-vive3.fw`, `aurora-index.fw`)를 SHA-256 검증 후 내려받습니다.
+1. **Zero-Docker / Zero-WSL2 네이티브 빌드 & 원본 커밋 업데이트 추적**
+   - `Nyabsi/Borealis`는 별도 릴리스 없이 `master` 브랜치 커밋으로 업데이트되므로, GitHub Commits/Compare API로 **로컬 소스 · 기기 설치 커밋 · GitHub `master` 최신 커밋**을 자동 비교해 새 커밋 수와 변경 내역을 표시합니다.
+   - 최신 **Aurora FPGA** 릴리스(`aurora-vive3.fw`, `aurora-index.fw`)도 자동 추적해 SHA-256 검증 후 내려받으며, 이미 최신 커밋의 검증된 로컬 빌드가 있으면 불필요한 재컴파일을 생략합니다.
    - 최초 1회 ARM 공식 Windows 네이티브 LLVM 툴체인(`ATfE-23.1.0-Windows-x86_64.zip`, SHA-256 검증)을 자동 설치한 뒤, Borealis `Makefile`을 동적으로 파싱해 `clang.exe` 병렬 컴파일 + `llvm-objcopy` + Watchman `.fw` 패키징을 수행합니다.
    - 커밋 타임스탬프 기반 `SOURCE_DATE_EPOCH`를 적용해 재현 가능 빌드(Reproducible Build)를 생성합니다.
 
@@ -32,6 +33,10 @@
    - **방향별 안전 2단계 순서**:
      - **Borealis 적용**: `Borealis Application 선행 → 정상 부팅/HWID/CRC-32 검증 → Aurora iCE40` (부트로더 복구에서 기종을 오선택해도 Borealis의 `BOARD_ACCEPTS()`가 핀·FPGA 구동 전 부트로더로 안전 복귀해 잘못된 FPGA 플래싱을 원천 차단)
      - **순정 롤백**: `Stock iCE40 선행 → HWID 검증 → Stock Application → 사후 CRC-32 & 캘리브레이션 검증` (미확인 Bootloader 기기의 맹목적 순정 롤백 차단)
+
+5. **자체 프로그램 최신 버전 알림 & 원클릭 자동 업데이트**
+   - 실행 시 및 상단 **`업데이트 확인`** 버튼 클릭 시 GitHub Releases에서 `BorealisSwapper` 새 버전을 자동 확인해 상단 알림 바와 릴리스 노트를 표시합니다.
+   - Windows 단일 실행 파일(`BorealisSwapper.exe`)로 실행 중일 때 `SHA256SUMS.txt` 및 GitHub 자산 다이제스트 이중 SHA-256 검증 + PE 헤더 검증을 거친 뒤, 기존 프로세스 종료 대기 → 원자적 교체(실패 시 `.old` 자동 롤백) → 새 버전 자동 재시작까지 안전하게 수행합니다.
 
 ## 다운로드 (GitHub Releases)
 

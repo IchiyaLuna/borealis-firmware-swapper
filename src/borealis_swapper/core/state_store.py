@@ -27,6 +27,8 @@ class InstalledVerdict:
     radio_kind: str = "unknown"  # "doorman" | "stock" | "custom_or_unknown" | "unknown"
     radio_label: str = "미확인 (라디오 미응답)"
     radio_detail: str = ""
+    installed_commit_sha: str | None = None
+    installed_short_sha: str | None = None
 
 
 class StateStore:
@@ -54,6 +56,9 @@ class StateStore:
             "stock_overrides": {},  # board_type -> {app_fw, ice40_fw}
             "stock_hashes": {},  # board_type -> {app_raw_crc32, app_fw_sha256, ice40_fw_sha256}
             "devices": {},  # serial -> dict
+            "upstream_check": {},
+            "app_update_check": {},
+            "dismissed_app_tag": "",
         }
 
     def save(self) -> None:
@@ -185,6 +190,45 @@ class StateStore:
                 if str(b.get("app_raw_crc32", "")).lower() == needle:
                     return copy.deepcopy(b)
             return None
+
+    def find_build_by_commit(self, board_type: str, commit_sha: str) -> dict[str, Any] | None:
+        with self._lock:
+            needle = commit_sha.strip().lower()
+            if not needle:
+                return None
+            for b in self.data.get("builds", {}).get(board_type, []):
+                if str(b.get("commit_sha", "")).lower() == needle:
+                    return copy.deepcopy(b)
+            return None
+
+    def record_upstream_check(self, summary: dict[str, Any]) -> None:
+        with self._lock:
+            self.data["upstream_check"] = copy.deepcopy(summary)
+            self.save()
+
+    def get_upstream_check(self) -> dict[str, Any]:
+        with self._lock:
+            val = self.data.get("upstream_check", {})
+            return copy.deepcopy(val) if isinstance(val, dict) else {}
+
+    def record_app_update_check(self, summary: dict[str, Any]) -> None:
+        with self._lock:
+            self.data["app_update_check"] = copy.deepcopy(summary)
+            self.save()
+
+    def get_app_update_check(self) -> dict[str, Any]:
+        with self._lock:
+            val = self.data.get("app_update_check", {})
+            return copy.deepcopy(val) if isinstance(val, dict) else {}
+
+    def set_dismissed_app_tag(self, tag: str) -> None:
+        with self._lock:
+            self.data["dismissed_app_tag"] = tag.strip()
+            self.save()
+
+    def get_dismissed_app_tag(self) -> str:
+        with self._lock:
+            return str(self.data.get("dismissed_app_tag") or "")
 
     def set_stock_override(self, board_type: str, app_fw: str, ice40_fw: str) -> None:
         with self._lock:
@@ -321,10 +365,16 @@ class StateStore:
             if matched_build:
                 app_label = f"Borealis ({matched_build['short_sha']})"
                 app_hash_match = f"CRC-32 일치 ({app_crc_hex} → 커밋 {matched_build['short_sha']})"
+                installed_commit_sha = str(matched_build.get("commit_sha") or "") or None
+                installed_short_sha = str(matched_build.get("short_sha") or "") or None
             else:
                 app_label = f"Borealis (외부/이전 빌드, {snapshot.version_report.fw_date_utc})"
                 app_hash_match = f"온플래시 CRC-32: {app_crc_hex} (로컬 빌드 DB에 없음)"
+                installed_commit_sha = None
+                installed_short_sha = None
         else:
+            installed_commit_sha = None
+            installed_short_sha = None
             git_str = snapshot.console_info.git_tag or "stock"
             app_label = f"순정 Valve/HTC Watchman v3 ({git_str})"
             if app_reg and stock_crc and app_crc_hex.lower() == stock_crc:
@@ -393,4 +443,6 @@ class StateStore:
             radio_kind=radio.kind,
             radio_label=radio.label,
             radio_detail=radio.detail,
+            installed_commit_sha=installed_commit_sha,
+            installed_short_sha=installed_short_sha,
         )

@@ -17,8 +17,18 @@ SINGLE_INSTANCE_IPC_NAME = "BorealisFirmwareSwapper_IPC_v1"
 BOREALIS_OWNER = "Nyabsi"
 BOREALIS_REPO = "Borealis"
 BOREALIS_BRANCH = "master"
-BOREALIS_GIT_URL = f"https://github.com/{BOREALIS_OWNER}/{BOREALIS_REPO}.git"
+BOREALIS_REPO_URL = f"https://github.com/{BOREALIS_OWNER}/{BOREALIS_REPO}"
+BOREALIS_GIT_URL = f"{BOREALIS_REPO_URL}.git"
 BOREALIS_API_BASE = f"https://api.github.com/repos/{BOREALIS_OWNER}/{BOREALIS_REPO}"
+
+# This companion tool's own GitHub repository (for self-update check & install)
+APP_GITHUB_OWNER = "IchiyaLuna"
+APP_GITHUB_REPO = "borealis-firmware-swapper"
+APP_GITHUB_URL = f"https://github.com/{APP_GITHUB_OWNER}/{APP_GITHUB_REPO}"
+APP_RELEASES_URL = f"{APP_GITHUB_URL}/releases"
+APP_API_BASE = f"https://api.github.com/repos/{APP_GITHUB_OWNER}/{APP_GITHUB_REPO}"
+APP_RELEASE_ASSET_NAME = "BorealisSwapper.exe"
+APP_CHECKSUM_ASSET_NAME = "SHA256SUMS.txt"
 
 # Upstream stock firmware dump archive linked in Nyabsi/Borealis Wiki FAQ
 # Pinned to an immutable commit SHA + per-file SHA-256 digests.
@@ -155,6 +165,10 @@ class AppPaths:
         return self.root / "stock-firmware"
 
     @property
+    def updates_dir(self) -> Path:
+        return self.root / "updates"
+
+    @property
     def state_db_path(self) -> Path:
         return self.root / "state.json"
 
@@ -166,6 +180,7 @@ class AppPaths:
             self.builds_dir,
             self.backups_dir,
             self.stock_cache_dir,
+            self.updates_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 

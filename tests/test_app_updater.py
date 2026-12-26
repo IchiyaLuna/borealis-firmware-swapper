@@ -1,0 +1,321 @@
+"""Tests for BorealisSwapper self-update SemVer parsing, SHA-256 verification, and updater script."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from borealis_swapper.core.app_updater import (
+    AppReleaseInfo,
+    AppUpdateError,
+    check_app_update,
+    cleanup_stale_update_artifacts,
+    download_and_verify_app_update,
+    evaluate_self_install_capability,
+    is_newer_version,
+    parse_semver,
+    parse_sha256sums,
+    write_windows_updater_script,
+)
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: bytes) -> None:
+        self._buf = io.BytesIO(payload)
+        self.headers = {"Content-Length": str(len(payload))}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class TestAppUpdater(unittest.TestCase):
+    def test_semver_parsing_and_ordering(self) -> None:
+        self.assertEqual(str(parse_semver("v1.0.3")), "1.0.3")
+        self.assertEqual(str(parse_semver("1.2")), "1.2.0")
+        self.assertEqual(str(parse_semver("v1.1.0-beta.2+build9")), "1.1.0-beta.2")
+        self.assertIsNone(parse_semver("not-a-version"))
+
+        self.assertTrue(is_newer_version("v1.1.0", "1.0.3"))
+        self.assertTrue(is_newer_version("1.0.10", "1.0.9"))
+        self.assertTrue(is_newer_version("1.1.0", "1.1.0-rc.1"))
+        self.assertFalse(is_newer_version("1.1.0-rc.1", "1.1.0"))
+        self.assertTrue(is_newer_version("1.1.0-beta.10", "1.1.0-beta.2"))
+        self.assertFalse(is_newer_version("1.0.3", "1.0.3"))
+        self.assertFalse(is_newer_version("0.9.9", "1.0.0"))
+
+    def test_parse_sha256sums_handles_formats_and_rejects_conflicts(self) -> None:
+        h1 = "a" * 64
+        h2 = "b" * 64
+        self.assertEqual(
+            parse_sha256sums(f"# comment\n{h1}  BorealisSwapper.exe\n", "BorealisSwapper.exe"),
+            h1,
+        )
+        self.assertEqual(
+            parse_sha256sums(f"{h1} *dist/BorealisSwapper.exe\n", "BorealisSwapper.exe"),
+            h1,
+        )
+        self.assertIsNone(parse_sha256sums(f"{h1}  other.exe\n", "BorealisSwapper.exe"))
+        with self.assertRaises(AppUpdateError):
+            parse_sha256sums(
+                f"{h1}  BorealisSwapper.exe\n{h2}  BorealisSwapper.exe\n",
+                "BorealisSwapper.exe",
+            )
+
+    def test_check_app_update_filters_draft_and_prerelease_and_picks_highest_semver(self) -> None:
+        releases_payload = [
+            {
+                "tag_name": "v2.0.0",
+                "draft": True,
+                "prerelease": False,
+                "name": "Draft",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.3.0-rc.1",
+                "draft": False,
+                "prerelease": True,
+                "name": "Pre-release",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.0.3",
+                "draft": False,
+                "prerelease": False,
+                "name": "v1.0.3",
+                "html_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.0.3",
+                "published_at": "2026-12-26T00:00:00Z",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.2.0",
+                "draft": False,
+                "prerelease": False,
+                "name": "Borealis Firmware Swapper v1.2.0",
+                "body": "Release notes here",
+                "html_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.2.0",
+                "published_at": "2026-12-27T01:00:00Z",
+                "assets": [
+                    {
+                        "name": "BorealisSwapper.exe",
+                        "size": 12345678,
+                        "browser_download_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/BorealisSwapper.exe",
+                        "digest": "sha256:" + ("c" * 64),
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "size": 90,
+                        "browser_download_url": "https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/SHA256SUMS.txt",
+                    },
+                ],
+            },
+        ]
+
+        with patch("borealis_swapper.core.app_updater._http_json", return_value=releases_payload):
+            st = check_app_update(current_version="1.1.0", include_prerelease=False)
+            self.assertTrue(st.update_available)
+            assert st.latest_release is not None
+            self.assertEqual(st.latest_release.tag_name, "v1.2.0")
+            self.assertTrue(st.latest_release.has_verifiable_exe)
+
+            st_latest = check_app_update(current_version="1.2.0", include_prerelease=False)
+            self.assertFalse(st_latest.update_available)
+            self.assertFalse(st_latest.can_self_install)
+
+            st_pre = check_app_update(current_version="1.2.0", include_prerelease=True)
+            self.assertTrue(st_pre.update_available)
+            assert st_pre.latest_release is not None
+            self.assertEqual(st_pre.latest_release.tag_name, "v1.3.0-rc.1")
+
+    def test_download_verifies_dual_sha256_pe_header_and_caches(self) -> None:
+        fake_exe = b"MZ" + b"\x90" * 512
+        exe_sha = _sha256(fake_exe)
+        sums_bytes = f"{exe_sha}  BorealisSwapper.exe\n".encode("ascii")
+
+        rel = AppReleaseInfo(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            title="v1.2.0",
+            body="",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.2.0",
+            published_at="2026-12-27T01:00:00Z",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/BorealisSwapper.exe",
+            exe_size=len(fake_exe),
+            exe_api_sha256=exe_sha,
+            checksum_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/SHA256SUMS.txt",
+        )
+        url_map = {
+            rel.exe_download_url: fake_exe,
+            rel.checksum_download_url: sums_bytes,
+        }
+        exe_downloads = 0
+
+        def fake_urlopen(req, timeout=60):
+            nonlocal exe_downloads
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url == rel.exe_download_url:
+                exe_downloads += 1
+            return _FakeHttpResponse(url_map[url])
+
+        with tempfile.TemporaryDirectory() as td:
+            upd_dir = Path(td) / "updates"
+            with (
+                patch("borealis_swapper.core.app_updater.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("borealis_swapper.core.github_sync.urllib.request.urlopen", side_effect=fake_urlopen),
+            ):
+                staged1 = download_and_verify_app_update(rel, upd_dir)
+                self.assertEqual(staged1.sha256, exe_sha)
+                self.assertTrue(staged1.staged_exe_path.is_file())
+                self.assertEqual(exe_downloads, 1)
+
+                # Second call reuses verified cached EXE without re-downloading EXE
+                staged2 = download_and_verify_app_update(rel, upd_dir)
+                self.assertEqual(staged2.staged_exe_path, staged1.staged_exe_path)
+                self.assertEqual(exe_downloads, 1)
+
+    def test_download_fails_closed_on_digest_conflict_missing_checksum_or_non_pe(self) -> None:
+        fake_exe = b"MZ" + b"\x00" * 128
+        exe_sha = _sha256(fake_exe)
+        other_sha = "f" * 64
+
+        # 1) API digest disagrees with SHA256SUMS.txt
+        rel_conflict = AppReleaseInfo(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            title="v1.2.0",
+            body="",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.2.0",
+            published_at="",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/BorealisSwapper.exe",
+            exe_size=len(fake_exe),
+            exe_api_sha256=exe_sha,
+            checksum_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/SHA256SUMS.txt",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with patch(
+                "borealis_swapper.core.app_updater.urllib.request.urlopen",
+                side_effect=lambda req, timeout=20: _FakeHttpResponse(
+                    f"{other_sha}  BorealisSwapper.exe\n".encode("ascii")
+                ),
+            ):
+                with self.assertRaises(AppUpdateError) as ctx:
+                    download_and_verify_app_update(rel_conflict, Path(td))
+                self.assertIn("다릅니다", str(ctx.exception))
+
+        # 2) Missing both API digest and SHA256SUMS.txt -> must refuse to run unverified binary
+        rel_no_sha = AppReleaseInfo(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            title="v1.2.0",
+            body="",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.2.0",
+            published_at="",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/BorealisSwapper.exe",
+            exe_size=len(fake_exe),
+            exe_api_sha256=None,
+            checksum_download_url=None,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(AppUpdateError) as ctx:
+                download_and_verify_app_update(rel_no_sha, Path(td))
+            self.assertIn("SHA-256", str(ctx.exception))
+
+        # 3) Non-PE payload (e.g. HTML error page) even if hash matches -> rejected & deleted
+        bad_payload = b"<html>not an exe</html>"
+        bad_sha = _sha256(bad_payload)
+        rel_bad_pe = AppReleaseInfo(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            title="v1.2.0",
+            body="",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.2.0",
+            published_at="",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/BorealisSwapper.exe",
+            exe_size=len(bad_payload),
+            exe_api_sha256=bad_sha,
+            checksum_download_url=None,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            upd_dir = Path(td)
+            with patch(
+                "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                side_effect=lambda req, timeout=60: _FakeHttpResponse(bad_payload),
+            ):
+                with self.assertRaises(AppUpdateError) as ctx:
+                    download_and_verify_app_update(rel_bad_pe, upd_dir)
+                self.assertIn("PE/MZ", str(ctx.exception))
+            self.assertEqual(list(upd_dir.glob("*.exe")), [])
+
+    def test_self_install_capability_updater_script_and_cleanup(self) -> None:
+        rel_ok = AppReleaseInfo(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            title="v1.2.0",
+            body="",
+            html_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/tag/v1.2.0",
+            published_at="",
+            prerelease=False,
+            exe_asset_name="BorealisSwapper.exe",
+            exe_download_url="https://github.com/IchiyaLuna/borealis-firmware-swapper/releases/download/v1.2.0/BorealisSwapper.exe",
+            exe_size=1024,
+            exe_api_sha256="a" * 64,
+            checksum_download_url=None,
+        )
+
+        can_dev, reason_dev = evaluate_self_install_capability(rel_ok, frozen_windows=False)
+        self.assertFalse(can_dev)
+        self.assertIn("개발/소스", reason_dev)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_target = Path(td) / "BorealisSwapper.exe"
+            fake_target.write_bytes(b"MZ")
+            can_win, reason_win = evaluate_self_install_capability(
+                rel_ok, target_exe=fake_target, frozen_windows=True
+            )
+            self.assertTrue(can_win)
+            self.assertEqual(reason_win, "")
+
+            upd_dir = Path(td) / "updates"
+            script = write_windows_updater_script(upd_dir)
+            raw = script.read_bytes()
+            # UTF-8 BOM required so Windows PowerShell 5.1 handles Korean/Unicode paths safely
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            text = raw.decode("utf-8-sig")
+            self.assertIn("[int]$OldPid", text)
+            self.assertIn("Get-FileHash", text)
+            self.assertIn("Move-Item", text)
+
+            old_bak = Path(f"{fake_target}.old")
+            new_tmp = Path(f"{fake_target}.new")
+            old_bak.write_bytes(b"old")
+            new_tmp.write_bytes(b"new")
+            cleanup_stale_update_artifacts(upd_dir, exe_path=fake_target)
+            self.assertFalse(script.exists())
+            self.assertFalse(old_bak.exists())
+            self.assertFalse(new_tmp.exists())
+            self.assertTrue(fake_target.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
