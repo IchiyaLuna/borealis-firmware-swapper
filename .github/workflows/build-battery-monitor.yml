@@ -111,6 +111,7 @@ jobs:
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
+              --latest=false \
               --title "Borealis Battery Monitor $TAG_NAME" \
               --notes "$NOTES" \
               --generate-notes \
