@@ -28,6 +28,7 @@ if str(_SRC_DIR) not in sys.path:
 from borealis_swapper.config import (
     ATFE_LINUX_X64,
     ATFE_VERSION,
+    AURORA_RELEASES_URL,
     BOREALIS_REPO_URL,
     VERIFIED_BOREALIS_COMMIT,
 )
@@ -264,8 +265,8 @@ def format_canary_markdown(
         lines.extend(
             [
                 "",
-                f"- **Aurora Release**: `{aurora_result.tag_name}` (`{aurora_result.asset_name}`, "
-                f"SHA-256 `{aurora_result.asset_sha256[:16]}...`)",
+                f"- **Aurora Release**: [`{aurora_result.tag_name}`]({AURORA_RELEASES_URL}/tag/{aurora_result.tag_name}) "
+                f"(`{aurora_result.asset_name}`, SHA-256 `{aurora_result.asset_sha256[:16]}...`)",
             ]
         )
 

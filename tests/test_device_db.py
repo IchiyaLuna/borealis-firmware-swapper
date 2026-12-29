@@ -40,8 +40,11 @@ class TestDeviceDb(unittest.TestCase):
         self.assertEqual(VIVE_TRACKER_2.min_sleep_fpga_version, 0x0218)
         self.assertTrue(VIVE_TRACKER_2.requires_unpatched_fpga_for_sleep)
         self.assertFalse(VIVE_TRACKER_2.has_remote_stock_dump)
-        self.assertEqual(VIVE_TRACKER_2.aurora_cache_filename, "aurora-vive2.fw")
-        self.assertEqual(VIVE_TRACKER_2.aurora_archive_candidates, ("aurora-vive2.fw", "aurora-vive2"))
+        self.assertEqual(VIVE_TRACKER_2.aurora_cache_filename, "ice40cm_hdk_20181219v2_26.fw")
+        self.assertEqual(
+            VIVE_TRACKER_2.aurora_archive_candidates,
+            ("ice40cm_hdk_20181219v2_26.fw", "aurora-vive2.fw", "aurora-vive2"),
+        )
 
     def test_format_fpga_version(self) -> None:
         self.assertEqual(format_fpga_version(0x0213), "v2.19")

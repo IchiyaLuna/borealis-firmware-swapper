@@ -1171,7 +1171,7 @@ class MainWindow(QMainWindow):
                 local_aurora_sha256=outcome.aurora.asset_sha256,
                 aurora_update_available=(not aur_match) if self.upstream_status.remote_aurora else False,
             )
-        # Re-scan stock cache so VIVE Tracker 2.0 picks up newly synced `aurora-vive2.fw` v2.26 fallback
+        # Re-scan stock cache so VIVE Tracker 2.0 picks up newly synced Valve CB132 v2.26 fallback
         self._refresh_steamvr_and_stock(render_home=False)
         self._refresh_advanced_build_cards()
 

@@ -22,6 +22,8 @@ from typing import Callable
 
 from borealis_swapper import __version__
 from borealis_swapper.config import (
+    AURORA_API_BASE,
+    AURORA_RELEASES_URL,
     BOREALIS_API_BASE,
     BOREALIS_BRANCH,
     BOREALIS_GIT_URL,
@@ -344,40 +346,60 @@ def fetch_latest_borealis_commit() -> RemoteCommitInfo:
     return fetch_borealis_commit(BOREALIS_BRANCH)
 
 
-def fetch_latest_aurora_release() -> AuroraReleaseInfo:
-    """Query GitHub Releases for the latest Aurora FPGA zip asset without downloading it."""
-    releases = _http_json(f"{BOREALIS_API_BASE}/releases")
-    if not isinstance(releases, list):
-        raise SyncError("GitHub 릴리스 목록 형식이 올바르지 않습니다.")
-
-    for rel in releases:
-        if not isinstance(rel, dict) or rel.get("draft"):
-            continue
-        for asset in rel.get("assets", []):
-            if not isinstance(asset, dict):
-                continue
+def _select_aurora_release_from_list(
+    releases: list[object],
+    *,
+    require_aurora_in_name: bool,
+    default_html_url: str,
+) -> AuroraReleaseInfo | None:
+    """Pick the latest non-draft Aurora release zip (preferring stable releases and `*aurora*.zip`)."""
+    non_draft = [rel for rel in releases if isinstance(rel, dict) and not rel.get("draft")]
+    ordered = [r for r in non_draft if not r.get("prerelease")] + [
+        r for r in non_draft if r.get("prerelease")
+    ]
+    for rel in ordered:
+        raw_assets = [a for a in (rel.get("assets") or []) if isinstance(a, dict)]
+        zip_assets = [a for a in raw_assets if str(a.get("name", "")).lower().endswith(".zip")]
+        preferred = [a for a in zip_assets if "aurora" in str(a.get("name", "")).lower()]
+        candidates = preferred if (preferred or require_aurora_in_name) else zip_assets
+        for asset in candidates:
             name = str(asset.get("name", ""))
-            if name.lower().endswith(".zip") and "aurora" in name.lower():
-                tag_name = str(rel.get("tag_name") or "unknown")
-                download_url = str(asset.get("browser_download_url") or "")
-                if not download_url.startswith("https://"):
-                    raise SyncError(f"안전하지 않은 Aurora 다운로드 URL입니다: {download_url}")
-                digest_field = str(asset.get("digest") or "")
-                expected_sha = (
-                    digest_field.split(":", 1)[1].lower()
-                    if digest_field.startswith("sha256:")
-                    else None
-                )
-                return AuroraReleaseInfo(
-                    tag_name=tag_name,
-                    asset_name=Path(name).name,
-                    download_url=download_url,
-                    expected_sha256=expected_sha,
-                    published_at=str(rel.get("published_at") or ""),
-                    html_url=str(rel.get("html_url") or f"{BOREALIS_REPO_URL}/releases"),
-                )
+            tag_name = str(rel.get("tag_name") or "unknown")
+            download_url = str(asset.get("browser_download_url") or "")
+            if not download_url.startswith("https://"):
+                raise SyncError(f"안전하지 않은 Aurora 다운로드 URL입니다: {download_url}")
+            digest_field = str(asset.get("digest") or "")
+            expected_sha = (
+                digest_field.split(":", 1)[1].lower()
+                if digest_field.startswith("sha256:")
+                else None
+            )
+            return AuroraReleaseInfo(
+                tag_name=tag_name,
+                asset_name=Path(name).name,
+                download_url=download_url,
+                expected_sha256=expected_sha,
+                published_at=str(rel.get("published_at") or ""),
+                html_url=str(rel.get("html_url") or default_html_url),
+            )
+    return None
 
-    raise SyncError("Borealis GitHub Releases에서 Aurora FPGA zip 자산을 찾지 못했습니다.")
+
+def fetch_latest_aurora_release() -> AuroraReleaseInfo:
+    """Query `Nyabsi/Aurora` GitHub Releases for the latest Aurora FPGA zip asset without downloading it."""
+    releases = _http_json(f"{AURORA_API_BASE}/releases")
+    if not isinstance(releases, list):
+        raise SyncError("Nyabsi/Aurora GitHub 릴리스 목록 형식이 올바르지 않습니다.")
+
+    found = _select_aurora_release_from_list(
+        releases,
+        require_aurora_in_name=False,
+        default_html_url=AURORA_RELEASES_URL,
+    )
+    if found is not None:
+        return found
+
+    raise SyncError("Nyabsi/Aurora GitHub Releases에서 Aurora FPGA zip 자산을 찾지 못했습니다.")
 
 
 def check_upstream_updates(
@@ -788,18 +810,27 @@ def _validate_aurora_board_file(
         if cand_name in extracted_files and extracted_files[cand_name].is_file():
             raw_path = extracted_files[cand_name]
             break
+    if raw_path is None and profile.board_type == "vive_tracker":
+        # Cryptographically pinned fallback: match any extracted file whose SHA-256 equals
+        # the verified unpatched Valve CB132 v2.26 bitstream, so upstream filename changes
+        # (e.g. legacy `aurora-vive2` -> `ice40cm_hdk_20181219v2_26.fw`) stay resilient.
+        for cand_path in extracted_files.values():
+            if cand_path.is_file() and sha256_file(cand_path) == VIVE_TRACKER_2_SLEEP_FPGA_SHA256:
+                raw_path = cand_path
+                break
     norm_name = profile.aurora_cache_filename
     norm_path = (target_dir / norm_name) if norm_name else None
 
     def _cleanup_rejected() -> None:
         if raw_path is not None:
             raw_path.unlink(missing_ok=True)
+        for cand_name in profile.aurora_archive_candidates:
+            (target_dir / cand_name).unlink(missing_ok=True)
         if norm_path is not None:
             norm_path.unlink(missing_ok=True)
 
     if raw_path is None:
-        if norm_path is not None:
-            norm_path.unlink(missing_ok=True)
+        _cleanup_rejected()
         raise SyncError(f"Aurora 아카이브에 필수 파일 누락: {profile.aurora_filename}")
 
     display_name = norm_name or raw_path.name
@@ -848,7 +879,8 @@ def _validate_aurora_board_file(
                 f"Valve CB132 v2.26 화이트리스트({VIVE_TRACKER_2_SLEEP_FPGA_SHA256[:12]}...)와 일치하지 않습니다."
             )
 
-    # Normalize extensionless members (e.g. `aurora-vive2` -> `aurora-vive2.fw`) ONLY after validation passes.
+    # Normalize alias/extensionless members (e.g. legacy `aurora-vive2` -> `ice40cm_hdk_20181219v2_26.fw`)
+    # ONLY after validation passes.
     if norm_path is not None and raw_path.name != norm_path.name:
         tmp_norm = norm_path.with_suffix(norm_path.suffix + ".tmp")
         tmp_norm.write_bytes(raw_path.read_bytes())
@@ -864,7 +896,7 @@ def sync_aurora_fpga(
     required_boards: tuple[str, ...] | list[str] | None = None,
     allow_partial: bool = False,
 ) -> AuroraSyncResult:
-    """Fetch and verify the latest Aurora FPGA release archive from GitHub.
+    """Fetch and verify the latest Aurora FPGA release archive from `Nyabsi/Aurora` GitHub Releases.
 
     Each supported board is validated independently (Fail-Closed per board, removing
     any rejected/stale files from disk). By default (`required_boards=None`,
@@ -873,7 +905,7 @@ def sync_aurora_fpga(
     validation change for one board never blocks unaffected boards.
     """
     if progress:
-        progress("GitHub에서 Aurora FPGA 릴리스 확인 중...", 0, 0)
+        progress("GitHub(Nyabsi/Aurora)에서 Aurora FPGA 릴리스 확인 중...", 0, 0)
     supported_types = tuple(p.board_type for p in POC_PROFILES)
     if required_boards is None:
         req_boards = supported_types

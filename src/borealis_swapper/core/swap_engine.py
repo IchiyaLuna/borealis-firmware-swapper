@@ -793,7 +793,7 @@ class SwapEngine:
                 if ice_info.file_sha256.lower() == VIVE_TRACKER_2_STOCK_V219_FPGA_SHA256:
                     raise SwapError(
                         f"선택된 FPGA({plan.ice40_fw_path.name})는 구버전 v2.19(0x0213)로 TS4231 절전을 지원하지 않습니다. "
-                        "Borealis 절전 적용에는 Valve CB132 v2.26(aurora-vive2.fw)이 필요합니다."
+                        "Borealis 절전 적용에는 Valve CB132 v2.26(ice40cm_hdk_20181219v2_26.fw)이 필요합니다."
                     )
                 if (
                     profile.board_type == "vive_tracker"
@@ -1534,7 +1534,7 @@ class SwapEngine:
                 if has_brls_patch:
                     warnings.append(
                         f"주의: {profile.display_name}에 BRLS 패치 FPGA(design v{post_snap.aurora_design_log})가 감지되었습니다. "
-                        "TS4231 절전을 위해서는 미패치 순정 Valve CB132 v2.26(aurora-vive2.fw)이 필요합니다."
+                        "TS4231 절전을 위해서는 미패치 순정 Valve CB132 v2.26(ice40cm_hdk_20181219v2_26.fw)이 필요합니다."
                     )
                 elif (
                     live_fpga_ver >= profile.min_sleep_fpga_version

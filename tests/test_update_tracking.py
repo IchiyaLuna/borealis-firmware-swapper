@@ -12,10 +12,12 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+from borealis_swapper.config import AURORA_API_BASE
 from borealis_swapper.core.device_db import classify_hwid
 from borealis_swapper.core.github_sync import (
     SyncError,
     check_upstream_updates,
+    fetch_latest_aurora_release,
     format_iso_date_short,
 )
 from borealis_swapper.core.state_store import StateStore
@@ -39,17 +41,24 @@ def _commit_item(sha: str, msg: str, date_iso: str, author: str = "Nyabsi") -> d
     }
 
 
-def _aurora_releases(tag: str = "aurora-v2", sha256: str = "aa" * 32) -> list[dict]:
+def _aurora_releases(
+    tag: str = "1.0.0",
+    sha256: str = "aa" * 32,
+    asset_name: str | None = None,
+    prerelease: bool = False,
+) -> list[dict]:
+    fname = asset_name or f"aurora-{tag}.zip"
     return [
         {
             "tag_name": tag,
             "draft": False,
-            "published_at": "2026-12-20T01:00:00Z",
-            "html_url": f"https://github.com/Nyabsi/Borealis/releases/tag/{tag}",
+            "prerelease": prerelease,
+            "published_at": "2026-12-29T07:39:44Z",
+            "html_url": f"https://github.com/Nyabsi/Aurora/releases/tag/{tag}",
             "assets": [
                 {
-                    "name": "Aurora-FPGA-firmware.zip",
-                    "browser_download_url": f"https://github.com/Nyabsi/Borealis/releases/download/{tag}/Aurora-FPGA-firmware.zip",
+                    "name": fname,
+                    "browser_download_url": f"https://github.com/Nyabsi/Aurora/releases/download/{tag}/{fname}",
                     "digest": f"sha256:{sha256}",
                 }
             ],
@@ -72,14 +81,14 @@ class TestUpstreamUpdateTracking(unittest.TestCase):
                     _commit_item(c_new1, "fix: imu calibration bias", "2026-12-25T18:30:00Z"),
                     _commit_item(c_local, "chore: previous baseline", "2026-12-24T10:00:00Z"),
                 ]
-            if url.endswith("/releases"):
-                return _aurora_releases(tag="aurora-v2", sha256="aa" * 32)
+            if url == f"{AURORA_API_BASE}/releases":
+                return _aurora_releases(tag="1.0.0", sha256="aa" * 32)
             raise AssertionError(f"Unexpected API URL: {url}")
 
         with patch("borealis_swapper.core.github_sync._http_json", side_effect=fake_http_json):
             st = check_upstream_updates(
                 local_commit_sha=c_local,
-                local_aurora_tag="aurora-v2",
+                local_aurora_tag="1.0.0",
                 local_aurora_sha256="aa" * 32,
             )
 
@@ -101,14 +110,14 @@ class TestUpstreamUpdateTracking(unittest.TestCase):
         def fake_http_json(url: str, timeout: int = 20):
             if "/commits?" in url:
                 return [_commit_item(c_head, "latest commit", "2026-12-26T00:00:00Z")]
-            if url.endswith("/releases"):
-                return _aurora_releases(tag="aurora-v2", sha256="bb" * 32)
+            if url == f"{AURORA_API_BASE}/releases":
+                return _aurora_releases(tag="1.0.0", sha256="bb" * 32)
             raise AssertionError(f"Unexpected API URL: {url}")
 
         with patch("borealis_swapper.core.github_sync._http_json", side_effect=fake_http_json):
             st = check_upstream_updates(
                 local_commit_sha=c_head,
-                local_aurora_tag="aurora-v2",
+                local_aurora_tag="1.0.0",
                 local_aurora_sha256="aa" * 32,
             )
 
@@ -139,14 +148,14 @@ class TestUpstreamUpdateTracking(unittest.TestCase):
                         _commit_item(c_head, "newest head", "2026-12-26T05:00:00Z"),
                     ],
                 }
-            if url.endswith("/releases"):
-                return _aurora_releases(tag="aurora-v3", sha256="cc" * 32)
+            if url == f"{AURORA_API_BASE}/releases":
+                return _aurora_releases(tag="1.0.0", sha256="cc" * 32)
             raise AssertionError(f"Unexpected URL: {url}")
 
         with patch("borealis_swapper.core.github_sync._http_json", side_effect=fake_http_json):
             st = check_upstream_updates(
                 local_commit_sha=c_old_local,
-                local_aurora_tag="aurora-v2",
+                local_aurora_tag="v0.0.1-fpga",
                 local_aurora_sha256="aa" * 32,
             )
 
@@ -242,6 +251,82 @@ class TestUpstreamUpdateTracking(unittest.TestCase):
             verdict = store.resolve_installed_status(snap)
             self.assertEqual(verdict.installed_commit_sha, commit_sha)
             self.assertEqual(verdict.installed_short_sha, "e512bd0")
+
+    def test_fetch_latest_aurora_release_uses_aurora_repo_and_prefers_stable_aurora_zip(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_http_json(url: str, timeout: int = 20):
+            seen_urls.append(url)
+            return [
+                {
+                    "tag_name": "2.0.0-draft",
+                    "draft": True,
+                    "prerelease": False,
+                    "assets": [
+                        {
+                            "name": "aurora-2.0.0-draft.zip",
+                            "browser_download_url": "https://github.com/Nyabsi/Aurora/releases/download/2.0.0-draft/aurora-2.0.0-draft.zip",
+                        }
+                    ],
+                },
+                {
+                    "tag_name": "1.1.0-rc1",
+                    "draft": False,
+                    "prerelease": True,
+                    "published_at": "2026-12-30T00:00:00Z",
+                    "html_url": "https://github.com/Nyabsi/Aurora/releases/tag/1.1.0-rc1",
+                    "assets": [
+                        {
+                            "name": "aurora-1.1.0-rc1.zip",
+                            "browser_download_url": "https://github.com/Nyabsi/Aurora/releases/download/1.1.0-rc1/aurora-1.1.0-rc1.zip",
+                            "digest": "sha256:" + "11" * 32,
+                        }
+                    ],
+                },
+                {
+                    "tag_name": "1.0.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-29T07:39:44Z",
+                    "html_url": "https://github.com/Nyabsi/Aurora/releases/tag/1.0.0",
+                    "assets": [
+                        {
+                            "name": "debug-symbols.zip",
+                            "browser_download_url": "https://github.com/Nyabsi/Aurora/releases/download/1.0.0/debug-symbols.zip",
+                        },
+                        {
+                            "name": "aurora-1.0.0.zip",
+                            "browser_download_url": "https://github.com/Nyabsi/Aurora/releases/download/1.0.0/aurora-1.0.0.zip",
+                            "digest": "sha256:" + "22" * 32,
+                        },
+                    ],
+                },
+            ]
+
+        with patch("borealis_swapper.core.github_sync._http_json", side_effect=fake_http_json):
+            rel = fetch_latest_aurora_release()
+
+        self.assertEqual(seen_urls, [f"{AURORA_API_BASE}/releases"])
+        self.assertEqual(rel.tag_name, "1.0.0")
+        self.assertEqual(rel.asset_name, "aurora-1.0.0.zip")
+        self.assertEqual(rel.expected_sha256, "22" * 32)
+        self.assertEqual(rel.html_url, "https://github.com/Nyabsi/Aurora/releases/tag/1.0.0")
+
+        # Falls back to non-aurora-named zip or prerelease if no stable `*aurora*.zip` exists
+        with patch(
+            "borealis_swapper.core.github_sync._http_json",
+            return_value=_aurora_releases(
+                tag="1.1.0-rc1", sha256="33" * 32, asset_name="fpga-bundle.zip", prerelease=True
+            ),
+        ):
+            rel_pre = fetch_latest_aurora_release()
+        self.assertEqual(rel_pre.tag_name, "1.1.0-rc1")
+        self.assertEqual(rel_pre.asset_name, "fpga-bundle.zip")
+
+        # Empty releases list fails closed with clear message mentioning Nyabsi/Aurora
+        with patch("borealis_swapper.core.github_sync._http_json", return_value=[]):
+            with self.assertRaisesRegex(SyncError, "Nyabsi/Aurora"):
+                fetch_latest_aurora_release()
 
     def test_format_iso_date_short(self) -> None:
         self.assertEqual(format_iso_date_short("2026-12-26T04:05:00Z"), "2026-12-26 04:05 UTC")

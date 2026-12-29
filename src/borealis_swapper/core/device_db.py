@@ -32,7 +32,7 @@ def format_fpga_version(fpga_version: int | None) -> str:
 class BoardProfile:
     board_type: str  # Borealis Makefile BOARD_TYPE
     display_name: str
-    aurora_filename: str  # Expected file inside Aurora-FPGA-firmware.zip
+    aurora_filename: str  # Expected file inside Aurora release zip (e.g. aurora-1.0.0.zip)
     expected_fpga_part: str  # Lattice iCE40 package (CB132 vs BG121)
     required_sleep_design: int  # BOARD_SLEEP_DESIGN (0 if unpatched stock FPGA sleeps)
     poc_supported: bool
@@ -48,7 +48,7 @@ class BoardProfile:
 
     @property
     def aurora_cache_filename(self) -> str:
-        """Normalized `.fw` filename stored in local cache (e.g. 'aurora-vive2' -> 'aurora-vive2.fw')."""
+        """Normalized `.fw` filename stored in local cache."""
         if not self.aurora_filename:
             return ""
         if self.aurora_filename.lower().endswith(".fw"):
@@ -57,7 +57,7 @@ class BoardProfile:
 
     @property
     def aurora_archive_candidates(self) -> tuple[str, ...]:
-        """Ordered candidate filenames when extracting from `Aurora-FPGA-firmware.zip`."""
+        """Ordered candidate filenames when extracting from the Aurora release zip."""
         cands: list[str] = []
         for name in (self.aurora_cache_filename, self.aurora_filename, *self.aurora_archive_aliases):
             if name and name not in cands:
@@ -104,14 +104,14 @@ INDEX_CONTROLLER = BoardProfile(
 VIVE_TRACKER_2 = BoardProfile(
     board_type="vive_tracker",
     display_name="HTC VIVE Tracker (2018 / 2.0)",
-    aurora_filename="aurora-vive2",
+    aurora_filename="ice40cm_hdk_20181219v2_26.fw",
     expected_fpga_part="iCE40HX8K-CB132",
     required_sleep_design=0,
     poc_supported=True,
     sensor_count=22,
     stock_manifest_hints=("vive_tracker_pro", "vive_tracker_2", "tracker_2", "0x840200"),
     min_sleep_fpga_version=0x0218,
-    aurora_archive_aliases=("aurora-vive2.fw",),
+    aurora_archive_aliases=("aurora-vive2.fw", "aurora-vive2"),
     has_remote_stock_dump=False,
 )
 

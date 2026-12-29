@@ -17,7 +17,12 @@ from PySide6.QtWidgets import (
 )
 
 from borealis_swapper import __version__
-from borealis_swapper.config import APP_RELEASES_URL, BOREALIS_BRANCH, BOREALIS_REPO_URL
+from borealis_swapper.config import (
+    APP_RELEASES_URL,
+    AURORA_RELEASES_URL,
+    BOREALIS_BRANCH,
+    BOREALIS_REPO_URL,
+)
 from borealis_swapper.core.app_updater import AppUpdateStatus
 from borealis_swapper.core.github_sync import UpstreamUpdateStatus, format_iso_date_short
 from borealis_swapper.gui.viewmodels import format_bytes_human
@@ -75,8 +80,14 @@ def render_upstream_changelog_html(
         status_txt = "🔔 GitHub master에 새 커밋이 있습니다."
 
     if upstream.remote_aurora:
+        aur_href = (
+            upstream.remote_aurora.html_url
+            if upstream.remote_aurora.html_url.startswith("https://")
+            else AURORA_RELEASES_URL
+        )
         aur_line = (
-            f"{html.escape(local_aur_tag)} → 최신 <b>{html.escape(upstream.remote_aurora.tag_name)}</b> "
+            f"{html.escape(local_aur_tag)} → 최신 "
+            f"<a href='{html.escape(aur_href)}'><b>{html.escape(upstream.remote_aurora.tag_name)}</b></a> "
             f"({'업데이트 있음' if upstream.aurora_update_available else '최신 일치'})"
         )
     elif upstream.aurora_error:
@@ -226,6 +237,15 @@ class UpdateDetailsDialog(QDialog):
         cmp_url = upstream.compare_url if upstream else f"{BOREALIS_REPO_URL}/commits/{BOREALIS_BRANCH}"
         btn_open_cmp.clicked.connect(lambda: open_https_url(cmp_url))
         up_btns.addWidget(btn_open_cmp)
+
+        btn_open_aur = QPushButton("GitHub에서 Aurora 릴리스 열기")
+        aur_url = (
+            upstream.remote_aurora.html_url
+            if (upstream and upstream.remote_aurora and upstream.remote_aurora.html_url.startswith("https://"))
+            else AURORA_RELEASES_URL
+        )
+        btn_open_aur.clicked.connect(lambda: open_https_url(aur_url))
+        up_btns.addWidget(btn_open_aur)
         up_btns.addStretch(1)
         up_lay.addLayout(up_btns)
         tabs.addTab(tab_up, "원본 Borealis / Aurora 변경 내역")

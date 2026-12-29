@@ -256,15 +256,73 @@ class TestStockDumpSync(unittest.TestCase):
         good_idx = make_fake_ice40_fw("iCE40HX8K-BG121", aurora_design=2)
         good_v2 = make_fake_ice40_fw("iCE40HX8K-CB132", aurora_design=0)
 
-        # 1) Valid zip with extensionless `aurora-vive2` matching whitelist -> normalized to `aurora-vive2.fw`!
+        # 1) Valid Nyabsi/Aurora 1.0.0 zip with `ice40cm_hdk_20181219v2_26.fw` matching whitelist!
+        zip_v1 = _build_zip(good_v3, good_idx, good_v2, v2_name="ice40cm_hdk_20181219v2_26.fw")
+        rel_v1 = AuroraReleaseInfo(
+            tag_name="1.0.0",
+            asset_name="aurora-1.0.0.zip",
+            download_url="https://github.com/Nyabsi/Aurora/releases/download/1.0.0/aurora-1.0.0.zip",
+            expected_sha256=_sha256(zip_v1),
+            published_at="2026-12-29T07:39:44Z",
+            html_url="https://github.com/Nyabsi/Aurora/releases/tag/1.0.0",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_v1),
+                patch(
+                    "borealis_swapper.core.github_sync.VIVE_TRACKER_2_SLEEP_FPGA_SHA256",
+                    _sha256(good_v2),
+                ),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_v1),
+                ),
+            ):
+                res_v1 = sync_aurora_fpga(Path(td) / "aurora")
+            self.assertIn("vive_tracker", res_v1.fpga_files)
+            v2_v1_info = res_v1.fpga_files["vive_tracker"]
+            self.assertTrue(v2_v1_info.is_valid)
+            self.assertFalse(v2_v1_info.is_aurora)
+            self.assertEqual(v2_v1_info.aurora_design, 0)
+            assert v2_v1_info.path is not None
+            self.assertEqual(v2_v1_info.path.name, "ice40cm_hdk_20181219v2_26.fw")
+            self.assertTrue(v2_v1_info.path.is_file())
+
+        # 1a) Renamed unpatched CB132 v2.26 file matching pinned SHA-256 also resolves & normalizes!
+        zip_renamed = _build_zip(good_v3, good_idx, good_v2, v2_name="cb132_renamed_v226.fw")
+        rel_renamed = AuroraReleaseInfo(
+            tag_name="1.0.1",
+            asset_name="aurora-1.0.1.zip",
+            download_url="https://github.com/Nyabsi/Aurora/releases/download/1.0.1/aurora-1.0.1.zip",
+            expected_sha256=_sha256(zip_renamed),
+            published_at="2026-12-30T00:00:00Z",
+            html_url="https://github.com/Nyabsi/Aurora/releases/tag/1.0.1",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel_renamed),
+                patch(
+                    "borealis_swapper.core.github_sync.VIVE_TRACKER_2_SLEEP_FPGA_SHA256",
+                    _sha256(good_v2),
+                ),
+                patch(
+                    "borealis_swapper.core.github_sync.urllib.request.urlopen",
+                    side_effect=lambda req, timeout=60: _FakeHttpResponse(zip_renamed),
+                ),
+            ):
+                res_ren = sync_aurora_fpga(Path(td) / "aurora")
+            assert res_ren.fpga_files["vive_tracker"].path is not None
+            self.assertEqual(res_ren.fpga_files["vive_tracker"].path.name, "ice40cm_hdk_20181219v2_26.fw")
+
+        # 1b) Legacy zip with extensionless `aurora-vive2` matching whitelist -> normalized to `.fw`!
         zip_ok = _build_zip(good_v3, good_idx, good_v2, v2_name="aurora-vive2")
         rel_ok = AuroraReleaseInfo(
             tag_name="v0.0.1-fpga",
             asset_name="Aurora-FPGA-firmware.zip",
-            download_url="https://github.com/Nyabsi/Borealis/releases/download/v0.0.1-fpga/Aurora-FPGA-firmware.zip",
+            download_url="https://github.com/Nyabsi/Aurora/releases/download/v0.0.1-fpga/Aurora-FPGA-firmware.zip",
             expected_sha256=_sha256(zip_ok),
             published_at="2026-12-20T00:00:00Z",
-            html_url="https://github.com/Nyabsi/Borealis/releases/tag/v0.0.1-fpga",
+            html_url="https://github.com/Nyabsi/Aurora/releases/tag/v0.0.1-fpga",
         )
         with tempfile.TemporaryDirectory() as td:
             with (
@@ -285,10 +343,10 @@ class TestStockDumpSync(unittest.TestCase):
             self.assertFalse(v2_info.is_aurora)
             self.assertEqual(v2_info.aurora_design, 0)
             assert v2_info.path is not None
-            self.assertEqual(v2_info.path.name, "aurora-vive2.fw")
+            self.assertEqual(v2_info.path.name, "ice40cm_hdk_20181219v2_26.fw")
             self.assertTrue(v2_info.path.is_file())
 
-            # P1-2 regression: re-syncing the same tag with updated `aurora-vive2` MUST overwrite stale `aurora-vive2.fw`!
+            # P1-2 regression: re-syncing the same tag with updated `aurora-vive2` MUST overwrite stale normalized `.fw`!
             import struct
             import zlib
             from borealis_swapper.core.fw_format import FOOTER_STRUCT, FW_MAGIC, TARGET_ICE40, crc32_u32
@@ -399,6 +457,8 @@ class TestStockDumpSync(unittest.TestCase):
             stale_dir.mkdir(parents=True)
             stale_norm = stale_dir / "aurora-vive2.fw"
             stale_norm.write_bytes(b"stale file")
+            stale_hdk = stale_dir / "ice40cm_hdk_20181219v2_26.fw"
+            stale_hdk.write_bytes(b"stale hdk")
 
             with (
                 patch("borealis_swapper.core.github_sync.fetch_latest_aurora_release", return_value=rel),
@@ -416,6 +476,7 @@ class TestStockDumpSync(unittest.TestCase):
                 self.assertIn("화이트리스트", res_v3.board_errors["vive_tracker"])
                 # Rejected & stale normalized files for `vive_tracker` MUST be deleted from disk!
                 self.assertFalse(stale_norm.exists())
+                self.assertFalse(stale_hdk.exists())
                 self.assertFalse((stale_dir / "aurora-vive2").exists())
 
                 # 2) Requiring the failing board (`vive_tracker`) still fails CLOSED!

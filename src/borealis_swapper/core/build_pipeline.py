@@ -171,7 +171,7 @@ def run_sync_and_build(
         src_res.method,
     )
 
-    emit_log("2) GitHub Releases에서 Aurora FPGA 비트스트림 확인 중...")
+    emit_log("2) GitHub Releases(Nyabsi/Aurora)에서 Aurora FPGA 비트스트림 확인 중...")
     aur_res = sync_aurora_fpga(
         paths.aurora_dir,
         progress=progress,

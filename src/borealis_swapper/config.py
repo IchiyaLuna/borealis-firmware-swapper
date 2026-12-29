@@ -21,6 +21,13 @@ BOREALIS_REPO_URL = f"https://github.com/{BOREALIS_OWNER}/{BOREALIS_REPO}"
 BOREALIS_GIT_URL = f"{BOREALIS_REPO_URL}.git"
 BOREALIS_API_BASE = f"https://api.github.com/repos/{BOREALIS_OWNER}/{BOREALIS_REPO}"
 
+# Aurora iCE40 FPGA companion repository (split from Nyabsi/Borealis as of 1.0.0)
+AURORA_OWNER = "Nyabsi"
+AURORA_REPO = "Aurora"
+AURORA_REPO_URL = f"https://github.com/{AURORA_OWNER}/{AURORA_REPO}"
+AURORA_RELEASES_URL = f"{AURORA_REPO_URL}/releases"
+AURORA_API_BASE = f"https://api.github.com/repos/{AURORA_OWNER}/{AURORA_REPO}"
+
 # Last audited & verified `Nyabsi/Borealis` master commit compatible with native_builder,
 # linker.ld memory map, Watchman `.fw` format, and HID/console parsers.
 # Used as an automatic Fail-Closed fallback if a new unverified master commit breaks builds.
@@ -44,7 +51,8 @@ STOCK_DUMPS_COMMIT = "2a6d84244fe3180b83c940f23b012f8448e40cbc"
 
 # Verified Valve CB132 iCE40 bitstreams for HTC VIVE Tracker 2.0 (2018 / TS4231):
 # - v2.26 (0x021A = 538 >= 0x0218): unpatched Valve CB132 that enables TS4231 sleep in Borealis;
-#   byte-for-byte identical to `aurora-vive2` (Aurora v0.0.1-fpga) and `vive_tracker_ver3_fpga.fw`.
+#   byte-for-byte identical to `ice40cm_hdk_20181219v2_26.fw` (Nyabsi/Aurora >= 1.0.0),
+#   legacy `aurora-vive2` (v0.0.1-fpga), and `vive_tracker_ver3_fpga.fw`.
 # - v2.19 (0x0213 = 531 < 0x0218): factory SteamVR bundle FPGA (`watchmanv3_fpga_20180123_v2_19.fw`),
 #   valid for authentic Stock rollback but cannot sleep TS4231 sensors under Borealis.
 VIVE_TRACKER_2_SLEEP_FPGA_SHA256 = (

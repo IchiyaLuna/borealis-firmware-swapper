@@ -107,7 +107,9 @@ class TestFwFormat(unittest.TestCase):
             self.skipTest("BOREALIS_TEST_AURORA_DIR is not set")
         v3 = AURORA_FIXTURE_DIR / "aurora-vive3.fw"
         idx = AURORA_FIXTURE_DIR / "aurora-index.fw"
-        v2 = AURORA_FIXTURE_DIR / "aurora-vive2"
+        v2 = AURORA_FIXTURE_DIR / "ice40cm_hdk_20181219v2_26.fw"
+        if not v2.is_file():
+            v2 = AURORA_FIXTURE_DIR / "aurora-vive2"
         if not v3.is_file():
             self.skipTest("Aurora release fixture files not present")
 

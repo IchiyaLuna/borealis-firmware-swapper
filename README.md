@@ -11,8 +11,8 @@
 ## 주요 기능
 
 1. **Zero-Docker / Zero-WSL2 네이티브 빌드 & 원본 커밋 업데이트 추적**
-   - `Nyabsi/Borealis`는 별도 릴리스 없이 `master` 브랜치 커밋으로 업데이트되므로, GitHub Commits/Compare API로 **로컬 소스 · 기기 설치 커밋 · GitHub `master` 최신 커밋**을 자동 비교해 새 커밋 수와 변경 내역을 표시합니다. 최신 `master` 커밋이 네이티브 빌드에 실패할 경우 감사·검증된 기준 커밋(`VERIFIED_BOREALIS_COMMIT`)으로 자동 안전 폴백하며, 일일 카나리 CI([upstream-canary.yml](.github/workflows/upstream-canary.yml))로 업스트림 호환성을 상시 점검합니다.
-   - 최신 **Aurora FPGA** 릴리스(`aurora-vive3.fw`, `aurora-index.fw`, 및 VIVE Tracker 2.0 TS4231 절전용 미패치 순정 `aurora-vive2` → `aurora-vive2.fw`)도 보드별 독립 검증(특정 보드 검증 실패 시 해당 보드만 격리) 및 SHA-256 검증 후 내려받으며, 이미 최신 커밋의 검증된 로컬 빌드가 있으면 불필요한 재컴파일을 생략합니다.
+   - `Nyabsi/Borealis` `master` 브랜치 커밋을 GitHub Commits/Compare API로 추적해 **로컬 소스 · 기기 설치 커밋 · GitHub `master` 최신 커밋**을 자동 비교하고 새 커밋 수와 변경 내역을 표시합니다. 최신 `master` 커밋이 네이티브 빌드에 실패할 경우 감사·검증된 기준 커밋(`VERIFIED_BOREALIS_COMMIT`)으로 자동 안전 폴백하며, 일일 카나리 CI([upstream-canary.yml](.github/workflows/upstream-canary.yml))로 업스트림 호환성을 상시 점검합니다.
+   - 최신 **Aurora FPGA** 릴리스([Nyabsi/Aurora](https://github.com/Nyabsi/Aurora), `aurora-vive3.fw`, `aurora-index.fw`, 및 VIVE Tracker 2.0 TS4231 절전용 미패치 순정 `ice40cm_hdk_20181219v2_26.fw` / 레거시 `aurora-vive2` 호환)도 보드별 독립 검증(특정 보드 검증 실패 시 해당 보드만 격리) 및 SHA-256 검증 후 내려받으며, 이미 최신 커밋의 검증된 로컬 빌드가 있으면 불필요한 재컴파일을 생략합니다.
    - 최초 1회 ARM 공식 Windows 네이티브 LLVM 툴체인(`ATfE-23.1.0-Windows-x86_64.zip`, SHA-256 검증)을 자동 설치한 뒤, Borealis `Makefile`을 동적으로 파싱해 `clang.exe` 병렬 컴파일 + `llvm-objcopy` + Watchman `.fw` 패키징을 수행합니다.
    - 커밋 타임스탬프 기반 `SOURCE_DATE_EPOCH`를 적용해 재현 가능 빌드(Reproducible Build)를 생성합니다.
 
@@ -78,7 +78,7 @@ pyinstaller --clean --noconfirm borealis_swapper.spec
   * **충돌 방지 & 분리 배포:** `BorealisSwapper.exe`나 플래싱 도구/Bootloader(`28DE:2301`) 감지 시 USB HID 폴링을 즉시 양보하며, 전용 워크플로우([build-battery-monitor.yml](.github/workflows/build-battery-monitor.yml))와 독립 태그(`battery-v*`)로 빌드·배포됩니다.
 
 ## 감사의 말 (Credits & Acknowledgments)
-* **[Nyabsi/Borealis](https://github.com/Nyabsi/Borealis)** (MPL-2.0) — 오픈소스 Watchman v3 펌웨어, Aurora FPGA 절전 설계, 펌웨어 포맷 및 HID 프로토콜의 원저작자.
+* **[Nyabsi/Borealis](https://github.com/Nyabsi/Borealis)** & **[Nyabsi/Aurora](https://github.com/Nyabsi/Aurora)** (MPL-2.0) — 오픈소스 Watchman v3 펌웨어, Aurora FPGA 절전 설계, 펌웨어 포맷 및 HID 프로토콜의 원저작자.
 * **[Arm Toolchain for Embedded (ATfE)](https://github.com/arm/arm-toolchain)** — Windows 네이티브 ARM LLVM 크로스 컴파일러.
 * **Valve SteamVR** — Watchman v3 플래싱 도구(`lighthouse_watchman_update`).
 
